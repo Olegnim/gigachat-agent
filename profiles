@@ -1,0 +1,10 @@
+# GigaChat profiles
+# Add your custom profiles here for different roles/stages.
+# Example:
+# "python": {
+#   "description": "Python-разработчик",
+#   "skills": ["skills/python/SKILL.md"],
+#   "instructions": [
+#     "Используйте black и isort для форматирования кода."
+#   ]
+# }

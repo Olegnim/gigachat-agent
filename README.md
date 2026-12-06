@@ -10,7 +10,7 @@
 
 ## Запуск
 1. Установите зависимости: `pip install -r requirements.txt`
-2. Создайте `.env` с переменной GIGACHAT_API_KEY
+2. Замените YOUR_API_KEY в app.py на ваш ключ
 3. Запустите: `python app.py`
 
 ## Структура проекта

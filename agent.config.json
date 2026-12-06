@@ -1,0 +1,247 @@
+{
+  "_readme": "Настройки агента. Пути задавать не обязательно: корень проекта = папка запуска (cwd), папка агента определяется автоматически из расположения agent.py. project_root здесь нужен только если агент запускается не из папки проекта. Переопределение: флаг -p, затем GIGACHAT_PROJECT_ROOT. Подстановки: ${env:VAR}, ${agent_home}, ${project_root}.",
+  "api": {
+    "api_key_env": "GIGACHAT_API_KEY",
+    "api_key": "",
+    "base_url": "https://gigachat.dev/api/v1",
+    "model": "GigaChat",
+    "temperature": 0.2,
+    "_thinking_help": "thinking — режим рассуждений (true/false). reasoning_effort — усилие: low / high / max (none выключает рассуждения; алиазы API minimal→low, medium/xhigh→high, ultra→max). Переключается на лету командой :think. В thinking mode temperature не действует, top_p работает в диапазоне 0.95–1.0.",
+    "thinking": true,
+    "reasoning_effort": "high",
+    "_max_tokens_help": "Лимит токенов ответа. 0 = значение по умолчанию API (8K без thinking, 64K с thinking, 128K при effort=max). Максимум 393216 (384K).",
+    "max_tokens": 0,
+    "_top_p_help": "Nucleus sampling, 0 = не передавать.",
+    "top_p": 0,
+    "_stream_help": "Стриминг (stream=true): ответ печатается по мере генерации, первые токены видны сразу, но без спиннера и без markdown-форматирования (может выглядеть сырым). false (по умолчанию) — ждать ответ целиком: анимация «GigaChat думает» и форматированный вывод. Переключается на лету командой :stream on|off.",
+    "stream": false,
+    "_context_limit_help": "Лимит контекста для полосы заполнения: число или строка с суффиксом k/M (65536, \"128k\", \"1M\"). 0 = показывать только количество токенов.",
+    "context_limit": "1M"
+  },
+  "vision": {
+    "_readme": "Передача изображений модели (https://developers.sber.ru/docs/ru/gigachat/api/vision): инструмент read_image отправляет картинку как image_url (base64 data URL). Поддерживаются JPEG, PNG, GIF, WebP; формат определяется по содержимому файла.",
+    "enabled": true,
+    "_max_bytes_help": "Лимит размера файла в байтах (inline base64 в API ограничен 32 МиБ на изображение и 48 МиБ на запрос).",
+    "max_bytes": 8388608,
+    "_detail_help": "low = уменьшение до 512x512 (быстрее и дешевле), high/original/auto = оригинал.",
+    "detail": "auto"
+  },
+  "paths": {
+    "project_root": "",
+    "skills_dir": "skills",
+    "mcp_config": [
+      "mcp_config.json",
+      ".mcp.json"
+    ],
+    "backup_dir": ".agent-cache/backups",
+    "_plugins_dirs_help": "Папки плагинов: .py-файлы с функцией register(api) добавляют агенту свои инструменты (см. plugins_loader.py и docs/development.md). Относительный путь ищется в проекте, затем в папке агента. Пустой список — плагины выключены. Плагин выполняется в процессе агента: подключайте только доверенные папки.",
+    "plugins_dirs": [
+      "plugins"
+    ]
+  },
+  "snapshots": {
+    "max_backups": 50
+  },
+  "mcp": {
+    "_readme": "Папки, которые агент объявляет MCP-серверам как разрешённые (roots/list). Пусто = только корень проекта. Папки, переданные серверу аргументами в mcp_config.json, добавляются автоматически. Относительные пути считаются от корня проекта.",
+    "roots": []
+  },
+  "cache": {
+    "ask_on_start": true
+  },
+  "agent": {
+    "max_steps": 0,
+    "_max_steps_help": "0 = без ограничений: задача не обрывается на середине. От зацикливания защищает loop_guard ниже.",
+    "api_retries": 3,
+    "language": "русском",
+    "_profile_help": "Профиль (роль) агента: ключ из секции profiles или \"\" — авто по стеку проекта. Переключается флагом --profile или командой :profile.",
+    "profile": "",
+    "loop_guard": {
+      "enabled": true,
+      "repeat_limit": 3
+    },
+    "instructions": []
+  },
+  "profiles": {
+    "_readme": "Профили (роли) агента: имя -> {description, skills, instructions}. skills — имена папок в skills/. Встроенные: php, python, frontend (см. config.py). Свой язык добавляется здесь, код агента менять не нужно. Пример: \"go\": { \"description\": \"Go-разработчик\", \"skills\": [\"code-quality\", \"go-conventions\"] }.",
+    "java": {
+      "description": "Java-разработчик (JVM, Spring, Maven/Gradle)",
+      "skills": [
+        "code-quality",
+        "java-conventions"
+      ],
+      "instructions": []
+    },
+    "kotlin": {
+      "description": "Kotlin/Android-разработчик",
+      "skills": [
+        "code-quality",
+        "kotlin-conventions",
+        "android"
+      ],
+      "instructions": []
+    },
+    "swift": {
+      "description": "Swift/iOS-разработчик (Apple-платформы)",
+      "skills": [
+        "code-quality",
+        "swift-conventions",
+        "ios"
+      ],
+      "instructions": []
+    },
+    "csharp": {
+      "description": "C#/.NET-разработчик (ASP.NET Core, EF Core, xUnit)",
+      "skills": [
+        "code-quality",
+        "csharp-conventions",
+        "dotnet"
+      ],
+      "instructions": []
+    },
+    "go": {
+      "description": "Go-разработчик (сервисы, CLI, микросервисы)",
+      "skills": [
+        "code-quality",
+        "go-conventions"
+      ],
+      "instructions": []
+    },
+    "rust": {
+      "description": "Rust-разработчик (cargo, tokio, CLI/сервисы)",
+      "skills": [
+        "code-quality",
+        "rust-conventions"
+      ],
+      "instructions": []
+    },
+    "ruby": {
+      "description": "Ruby/Rails-разработчик",
+      "skills": [
+        "code-quality",
+        "ruby-conventions"
+      ],
+      "instructions": []
+    },
+    "cpp": {
+      "description": "C/C++ разработчик (CMake, современный C++)",
+      "skills": [
+        "code-quality",
+        "cpp-conventions"
+      ],
+      "instructions": []
+    },
+    "devops": {
+      "description": "DevOps/SRE (Docker, Kubernetes, CI)",
+      "skills": [
+        "code-quality",
+        "devops"
+      ],
+      "instructions": []
+    }
+  },
+  "lint": {
+    "enabled": true,
+    "timeout": 30,
+    "rules": [
+      {
+        "ext": [
+          ".php",
+          ".phtml"
+        ],
+        "command": "D:\\xampp\\php\\php.exe -l {file}",
+        "label": "php -l"
+      },
+      {
+        "ext": [
+          ".js",
+          ".mjs",
+          ".cjs"
+        ],
+        "command": "node --check {file}",
+        "label": "node --check"
+      },
+      {
+        "ext": [
+          ".py"
+        ],
+        "command": "python -m py_compile {file}",
+        "label": "python -m py_compile"
+      },
+      {
+        "ext": [
+          ".java"
+        ],
+        "command": "javac -proc:only {file}",
+        "label": "javac -proc:only"
+      },
+      {
+        "ext": [
+          ".kt",
+          ".kts"
+        ],
+        "command": "kotlinc {file} -d .agent-cache/lint-kotlin",
+        "label": "kotlinc"
+      },
+      {
+        "ext": [
+          ".swift"
+        ],
+        "command": "swiftc -parse {file}",
+        "label": "swiftc -parse"
+      },
+      {
+        "ext": [
+          ".go"
+        ],
+        "command": "gofmt -e {file}",
+        "label": "gofmt -e"
+      },
+      {
+        "ext": [
+          ".rb"
+        ],
+        "command": "ruby -c {file}",
+        "label": "ruby -c"
+      }
+    ]
+  },
+  "tools": {
+    "shell_timeout": 60,
+    "web": {
+      "enabled": true,
+      "timeout": 20,
+      "max_chars": 20000,
+      "results": 5,
+      "excerpt_paragraphs": 8
+    },
+    "_output_help": "Бюджет вывода инструментов: столько символов результата уходит модели. Большие логи (pytest, сборка, git log, веб-страница) превращаются в выжимку — ошибки + первые/последние строки, а полный текст сохраняется в .agent-cache/output и читается через read_range/search_code.",
+    "output": {
+      "enabled": true,
+      "max_chars": 6000,
+      "head_lines": 25,
+      "tail_lines": 15,
+      "keep_files": 40,
+      "no_digest": [
+        "read_file",
+        "read_range"
+      ]
+    },
+    "_search_help": "Поиск по коду (search_code/file_outline/read_symbol/diff_files): инструменты работают локально и отдают выжимку вместо простыней.",
+    "search": {
+      "max_results": 60,
+      "context": 0,
+      "max_files": 5000
+    }
+  },
+  "vscode": {
+    "_readme": "Мост к расширению VS Code (папка vscode-extension/): агент открывает и закрывает файлы прямо в редакторе, поэтому видно, с чем он работает. Расширение пишет порт и токен в .agent-cache/vscode-bridge.json; если оно не запущено, инструменты vscode_* просто не показываются модели.",
+    "enabled": true,
+    "auto_open": true,
+    "auto_close_previous": false,
+    "timeout": 5,
+    "auto_start": true,
+    "start_wait": 8,
+    "_auto_start_help": "При старте интерактивного режима, если моста нет: запустить VS Code с проектом (CLI `code`) и ждать мост start_wait секунд. Выключить — auto_start: false; поднять вручную в сессии — команда :vscode start."
+  }
+}
