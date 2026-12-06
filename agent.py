@@ -1,45 +1,51 @@
 """
-DeepSeek CLI Agent — универсальный помощник по коду (PHP, Python, JS/TS, веб).
+GigaChat CLI Agent — помощник по коду для любого стека.
 
 Возможности:
-- работа с конкретным проектом (--project-root);
+- работа с конкретным проектом (--project-root / -p);
 - автоопределение стека проекта (composer.json, package.json, pyproject.toml, ...);
 - профили (роли) агента: --profile php / python / frontend или свои из секции
-  "profiles" в конфиге (привязывают агента к нужному набору навыков);
-- правила под проект через навыки (skills) и agent.instructions в конфиге;
+  "profiles" в конфиге;
+- правила под проект через навыки (skills) и agent.instructions;
 - автолинтер: проверка синтаксиса файла сразу после write_file/edit_file;
-- шаги без лимита (agent.max_steps = 0) + loop-guard: защита от зацикливания
-  на повторяющемся действии;
+- шаги без лимита (agent.max_steps = 0) + loop-guard от зацикливания;
 - подтверждение опасных операций;
 - мягкое планирование: PLAN.md, одно подтверждение и автопилот (:plan, PLAN_MODE);
 - автоснапшоты файлов перед правкой (.agent-cache/backups/);
 - MCP-серверы через mcp_config.json;
-- возможности API: режим рассуждений (api.thinking / reasoning_effort, команда
-  :think), лимит ответа (api.max_tokens), передача изображений модели
-  (read_image, секция vision), стриминг ответа (api.stream / команда :stream);
+- возможности GigaChat API: вызов функций (functions/function_call), стриминг
+  (api.stream / :stream), изображения (read_image → загрузка файла → attachments),
+  лимит ответа (api.max_tokens);
 - интерактивный REPL с командами (:help, :tokens, :context, :restore, ...);
 - спиннер, цветной вывод, статистика токенов и размера контекста.
 
-Никаких зашитых под конкретный язык правил здесь нет: язык, стек и проверки
-описываются в скиллах (skills/*/SKILL.md), профилях, секции "lint" и
-agent.instructions файла agent.config.json.
+Особенности GigaChat API, которые учтены здесь:
+  * функции описываются массивом `functions`, режим — `function_call`;
+  * результат функции возвращается сообщением role="function" сразу после
+    сообщения ассистента с function_call (иначе 422 «every assistant function
+    call must have a result in history»);
+  * системный промпт — строго первым и в единственном экземпляре;
+  * access token живёт 30 минут и обновляется автоматически (см. gigachat_client).
+
+Язык, стек и проверки задаются в скиллах (skills/*/SKILL.md), профилях,
+секции "lint" и agent.instructions файла agent.config.json — код агента
+под конкретный язык не затачивается.
 """
 
-import re
-import os
-import sys
-import json
-import time
-import shutil
-import platform
 import argparse
 import asyncio
+import inspect
+import json
+import os
+import platform
+import re
+import sys
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
-from openai import OpenAI
+import config as app_config
 
 # Консоль Windows по умолчанию cp1251 — без этого падают символы ✓/✗ и эмодзи.
 for _stream in (sys.stdout, sys.stderr):
@@ -51,9 +57,9 @@ for _stream in (sys.stdout, sys.stderr):
 # --- UI: rich (опционально) ---
 try:
     from rich.console import Console
+    from rich.live import Live
     from rich.markdown import Markdown
     from rich.panel import Panel
-    from rich.live import Live
     from rich.spinner import Spinner
     from rich.text import Text
     from rich.errors import MarkupError
@@ -62,19 +68,18 @@ try:
 except ImportError:
     HAS_RICH = False
     console = None
-    MarkupError = ValueError     # чтобы except ниже работал без rich
+    MarkupError = ValueError
 
 # --- UI: prompt_toolkit (опционально) ---
 try:
     from prompt_toolkit import PromptSession
-    from prompt_toolkit.history import FileHistory
     from prompt_toolkit.formatted_text import ANSI
+    from prompt_toolkit.history import FileHistory
     from prompt_toolkit.patch_stdout import patch_stdout
     HAS_PT = True
 except ImportError:
     HAS_PT = False
 
-import config as app_config
 from config import (
     CONFIG_PATH,
     agent_home,
@@ -92,11 +97,6 @@ from config import (
     web_settings as config_web_settings,
     output_settings as config_output_settings,
     vision_settings as config_vision_settings,
-    thinking_enabled as config_thinking_enabled,
-    reasoning_effort as config_reasoning_effort,
-    thinking_summary as config_thinking_summary,
-    set_thinking as config_set_thinking,
-    set_reasoning_effort as config_set_reasoning_effort,
     max_output_tokens as config_max_output_tokens,
     api_top_p as config_api_top_p,
     stream_enabled as config_stream_enabled,
@@ -107,26 +107,29 @@ from config import (
     agent_instructions as config_agent_instructions,
     lint_settings as config_lint_settings,
 )
-from tools import TOOLS, REGISTRY, WEB_TOOLS, GIT_TOOLS, PATH_TOOLS, VSCODE_TOOLS, VISION_TOOLS
-from tools import linter, loop_guard
-from tools import digest as digest_tools
-from tools import vscode as vscode_tools
-from tools.filesystem import project_outline
-from tools.stack import stack_summary, detect_tags
-from tools.cache import cache_overview, clear_cache, format_overview, human_size
-from skills_loader import load_skills_for_stack
+from gigachat_client import (
+    AuthError, GigaChatClient, GigaChatError, describe_ca, resolve_verify,
+)
 from mcp_integration import MCPManager, load_mcp_servers
 from plugins_loader import PluginLoadResult, load_plugins
+from skills_loader import load_skills_for_stack, skills_overview
+from tools import (
+    DANGEROUS_TOOLS, GIT_TOOLS, PATH_TOOLS, REGISTRY, TOOLS, VISION_TOOLS,
+    VSCODE_TOOLS, WEB_TOOLS,
+)
+from tools import digest as digest_tools
+from tools import linter
+from tools import loop_guard
+from tools.cache import cache_overview, clear_cache, format_overview, human_size
+from tools.filesystem import project_outline
+from tools.snapshot import (
+    list_snapshots, restore as restore_snapshot, set_project_root as snapshot_set_root,
+    snapshot_file,
+)
+from tools.stack import describe_project, detect_tags, stack_summary
 
-# --- Snapshot (автоснапшоты перед правкой) ---
-try:
-    from tools import snapshot
-    from tools.snapshot import snapshot_file
-    HAS_SNAPSHOT = True
-except ImportError:
-    HAS_SNAPSHOT = False
-    snapshot = None
-    snapshot_file = None
+AGENT_NAME = "GigaChat Agent"
+AGENT_VERSION = "1.0.0"
 
 
 # ---------- UI-хелперы ----------
@@ -144,7 +147,7 @@ def ui_print(text: str, style: str = "") -> None:
             console.print(Markdown(text))
         elif style:
             # Text, а не markup-строка: в тексте модели/ошибки могут быть
-            # квадратные скобки ([...]) — их нельзя разбирать как разметку.
+            # квадратные скобки — их нельзя разбирать как разметку.
             console.print(Text(text, style=style))
         else:
             console.print(text)
@@ -161,18 +164,21 @@ def ui_error(text: str) -> None:
 
 
 def ui_tool_call(name: str, args: dict) -> None:
-    args_preview = ", ".join(
-        f"{k}={str(v)[:60]}{'...' if len(str(v)) > 60 else ''}"
-        for k, v in args.items()
+    preview = ", ".join(
+        f"{key}={str(value)[:60]}{'...' if len(str(value)) > 60 else ''}"
+        for key, value in args.items()
     )
-    ui_print(f"→ {name}({args_preview})", style="cyan")
+    ui_print(f"→ {name}({preview})", style="cyan")
 
 
 def ui_tool_result(name: str, result: str) -> None:
-    preview = result.strip().splitlines()[0] if result.strip() else "(пусто)"
+    text = (result or "").strip()
+    preview = text.splitlines()[0] if text else "(пусто)"
     if len(preview) > 100:
         preview = preview[:100] + "..."
-    ui_print(f"  ✓ {preview}", style="dim green")
+    ok = not text.startswith("ERROR") and not text.startswith("EXIT")
+    ui_print(f"  {'✓' if ok else '✗'} {preview}",
+             style="dim green" if ok else "yellow")
 
 
 def fmt_num(n: int) -> str:
@@ -180,24 +186,17 @@ def fmt_num(n: int) -> str:
 
 
 def ui_status(status_line: str) -> None:
-    """Строка статуса (контекст/токены): разметка + приглушённый стиль.
-
-    Раньше строка печаталась как `Text(...)`, а этот класс не разбирает
-    Rich-разметку — в терминал попадали литералы `[green]░…[/green]` и
-    `[bold]сессия:[/bold]`. Поэтому разметку разбираем явно.
-    """
     if not console:
         print(_strip_tags(status_line))
         return
     try:
         console.print(Text.from_markup(status_line, style="dim"))
     except MarkupError:
-        # Чужая/некорректная разметка не должна ломать вывод статуса.
         console.print(Text(_strip_tags(status_line), style="dim"))
 
 
 def _ask(prompt: str) -> str:
-    """Безопасный input(): при отсутствии stdin (пайп, CI) возвращает пустую строку."""
+    """Безопасный input(): без stdin (пайп, CI) возвращает пустую строку."""
     try:
         return input(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
@@ -207,109 +206,63 @@ def _ask(prompt: str) -> str:
 
 # ---------- Глобальные переменные ----------
 
-# Клиент создаётся лениво (в _get_client): на момент импорта модуля ключ может
-# быть ещё не задан, а падать нужно понятным сообщением, а не traceback'ом
-# из openai.OpenAI().
-client: OpenAI | None = None
+client: GigaChatClient | None = None
+SESSION_ID: str | None = None
 
-
-def _get_client() -> OpenAI:
-    """Возвращает клиента OpenAI, создавая его при первом обращении."""
-    global client
-    if client is None:
-        if not app_config.API_KEY:
-            env_name = app_config.API.get("api_key_env") or "DEEPSEEK_API_KEY"
-            ui_error(f"API-ключ не задан: установите {env_name} "
-                     f"или api.api_key в .agent.config.json.")
-            sys.exit(1)
-        client = OpenAI(api_key=app_config.API_KEY,
-                        base_url=app_config.BASE_URL)
-    return client
-
-
-# Корень проекта = папка запуска (cwd), если не переопределён в agent.config.json
-# или флагом -p. Финализируется в main_async() через config.setup().
-PROJECT_ROOT = Path(app_config.PROJECT_ROOT)
+PROJECT_ROOT = Path.cwd()
 CONFIRM_MODE = True
 
-# Мягкий режим планирования. Состояния:
+# Мягкий режим планирования:
 #   auto     — по умолчанию: агент сам решает, спрашивает «планировать или сразу?»;
 #   planning — только план: правки файлов запрещены, кроме PLAN.md;
-#   run      — план утверждён (:plan approve): автопилот без подтверждений;
-#   off      — без планирования: выполнять сразу.
+#   run      — план утверждён: автопилот без подтверждений;
+#   off      — без планирования.
 PLAN_MODE = "auto"
 PLAN_FILE = "PLAN.md"
 CONFIRM_BEFORE_PLAN = True
 
-DANGEROUS_TOOLS = {
-    "write_file", "edit_file", "run_shell",
-    "filesystem__write_file", "filesystem__edit_file",
-    "filesystem__move_file", "filesystem__create_directory",
-}
-SNAPSHOT_TOOLS = {
-    "write_file", "edit_file",
-    "filesystem__write_file", "filesystem__edit_file",
-}
-# Инструменты, которые меняют файлы: в режиме планирования запрещены,
-# кроме записи самого PLAN.md (run_shell оставлен — им план только исследуют).
-WRITE_TOOLS = {
-    "write_file", "edit_file",
-    "filesystem__write_file", "filesystem__edit_file",
-    "filesystem__move_file", "filesystem__create_directory",
-}
+# Инструменты, требующие подтверждения пользователя.
+DANGEROUS_TOOLS = set(DANGEROUS_TOOLS)
+SNAPSHOT_TOOLS = {"write_file", "edit_file"}
+WRITE_TOOLS = {"write_file", "edit_file", "move_file", "create_directory", "delete_file"}
+
 mcp_manager: MCPManager | None = None
-# Итог загрузки плагинов (см. _load_plugins): подключённые имена, инструменты,
-# ошибки. Заполняется на старте, чтобы `--doctor` и баннер показали результат.
 PLUGINS: PluginLoadResult | None = None
 
-# Статистика за сессию
 TOKEN_STATS = {
     "prompt": 0,
     "completion": 0,
     "total": 0,
-    "cache_hit": 0,
-    "cache_miss": 0,
-    "reasoning": 0,
+    "cached": 0,
     "requests": 0,
 }
 
 CONTEXT_SIZE = 0
-
-# Спрашивать ли при старте REPL про очистку кэша (снимается флагом --no-cache-ask).
 ASK_CACHE_ON_START = True
-
 # Сколько символов результата инструмента уходит в контекст.
 TOOL_RESULT_LIMIT = 8000
+LOG_PATH: Path | None = None
+
+# Пути, когда-либо прочитанные как изображения (для read_image).
+_IMAGES: dict[str, str] = {}
+# file_id загруженных изображений, ожидающих отправки вложениями.
+_pending_images: list[str] = []
 
 
 # ---------- Вспомогательные функции ----------
 
 def _nfc_casefold(text: str) -> str:
-    """Ключ сравнения имён файлов: Unicode-NFC + нижний регистр."""
     return unicodedata.normalize("NFC", text).casefold()
 
 
 def _match_existing(path: Path, root: Path) -> Path:
-    """Возвращает фактический путь на диске (или исходный, если совпадений нет).
-
-    Разные файловые системы обращаются с именами по-разному: macOS хранит их
-    в NFD (а не в NFC, как присылает модель), Linux различает регистр, Windows
-    и macOS — нет. Без этой поправки файл «src/Файл.py» из ответа модели
-    молча не находился: `Path.is_file()` давал False.
-
-    Сопоставление идёт по компонентам от корня проекта: точное совпадение
-    выигрывает, иначе берётся первое имя, равное по NFC-форме без учёта
-    регистра. Несуществующий хвост (например, новый файл для write_file)
-    сохраняется как есть — писать его нужно в реальную папку.
-    """
+    """Фактический путь на диске с поправкой на NFC и регистр файловой системы."""
     try:
-        rel = path.relative_to(root)
+        relative = path.relative_to(root)
     except ValueError:
         return path
-
-    parts = list(rel.parts)
     current = root
-    for i, part in enumerate(parts):
+    for part in relative.parts:
         candidate = current / part
         if candidate.exists():
             current = candidate
@@ -317,29 +270,25 @@ def _match_existing(path: Path, root: Path) -> Path:
         try:
             entries = list(current.iterdir())
         except OSError:
-            break
+            return path
         key = _nfc_casefold(part)
-        match = next((e for e in entries if _nfc_casefold(e.name) == key), None)
+        match = next((entry for entry in entries if _nfc_casefold(entry.name) == key),
+                     None)
         if match is None:
-            return current.joinpath(*parts[i:])
+            return path
         current = match
     return current
 
 
 def safe_path(path: str) -> Path:
-    """Путь внутри проекта; выход за его пределы — ошибка.
-
-    Если точного пути нет, пробуем найти фактический (`_match_existing`):
-    на macOS имена файлов в NFD, а на Windows/macOS ещё и регистр не важен —
-    так путь из ответа модели всё равно попадает в нужный файл.
-    """
+    """Путь внутри проекта; выход за его пределы — ошибка."""
     root = PROJECT_ROOT.resolve()
-    p = (root / path).resolve() if not Path(path).is_absolute() else Path(path).resolve()
-    if p != root and not p.is_relative_to(root):
+    candidate = (Path(path) if Path(path).is_absolute() else root / path).resolve()
+    if candidate != root and not candidate.is_relative_to(root):
         raise ValueError(f"Путь вне проекта запрещён: {path}")
-    if not p.exists():
-        p = _match_existing(p, root)
-    return p
+    if not candidate.exists():
+        candidate = _match_existing(candidate, root)
+    return candidate
 
 
 def confirm(tool_name: str, args: dict) -> bool:
@@ -348,30 +297,24 @@ def confirm(tool_name: str, args: dict) -> bool:
         return True
 
     if console:
-        body = "\n".join(
-            f"[yellow]{k}[/yellow]: {str(v)[:300]}" for k, v in args.items()
-        )
+        body = "\n".join(f"[yellow]{key}[/yellow]: {str(value)[:300]}"
+                         for key, value in args.items())
         console.print()
         console.print(Panel(body, title=f"[bold red]{tool_name}[/bold red]",
                             border_style="red"))
     else:
         print(f"\n[!] {tool_name}")
-        for k, v in args.items():
-            print(f"    {k}: {str(v)[:300]}")
+        for key, value in args.items():
+            print(f"    {key}: {str(value)[:300]}")
 
-    try:
-        ans = input("Выполнить? (y/n/a=all): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return False
-
-    if ans == "a":
+    answer = _ask("Выполнить? (y/n/a=all): ")
+    if answer == "a":
         CONFIRM_MODE = False
         return True
-    return ans == "y"
+    return answer == "y"
 
 
 def plan_progress() -> tuple[int, int]:
-    """Сколько задач плана отмечено сделанными и сколько их всего (по чекбоксам)."""
     path = PROJECT_ROOT / PLAN_FILE
     try:
         text = path.read_text(encoding="utf-8")
@@ -383,160 +326,98 @@ def plan_progress() -> tuple[int, int]:
 
 
 def _is_plan_file(args: dict) -> bool:
-    """Относится ли правка к самому файлу плана."""
-    path = args.get("path") or ""
-    return Path(str(path)).name.lower() == PLAN_FILE.lower()
+    return Path(str(args.get("path") or "")).name.lower() == PLAN_FILE.lower()
 
 
 def plan_guard(name: str, args: dict) -> str:
-    """Запрет правок до утверждения плана. Возвращает текст отказа или "".
-
-    Мягкий вариант: в режиме планирования менять можно только PLAN.md,
-    остальное — после :plan approve (тогда включается автопилот).
-    """
     if PLAN_MODE != "planning" or name not in WRITE_TOOLS or _is_plan_file(args):
         return ""
     return (
-        f"ERROR: режим планирования — правки файлов запрещены до утверждения "
+        "ERROR: режим планирования — правки файлов запрещены до утверждения "
         f"плана ({PLAN_FILE} можно писать всегда). Составь план и попроси "
-        f"подтверждение: пользователь вводит :plan approve."
+        "подтверждение: пользователь вводит :plan approve."
     )
 
 
 def make_snapshot(tool_name: str, args: dict) -> None:
-    """Делает снапшот файла перед правкой. Молча пропускает ошибки."""
-    if not HAS_SNAPSHOT:
-        return
     if tool_name not in SNAPSHOT_TOOLS:
         return
     path = args.get("path")
     if not path:
         return
     try:
-        result = snapshot_file(path)
-        if result:
-            ui_info(str(result))
-    except Exception as e:
-        ui_info(f"snapshot пропущен ({type(e).__name__}): {e}")
+        saved = snapshot_file(path)
+        if saved:
+            ui_info(f"снапшот: {saved}")
+    except Exception as exc:
+        ui_info(f"снапшот пропущен ({type(exc).__name__}): {exc}")
 
 
 def _as_text_list(value) -> list[str]:
-    """Строка/список → список непустых строк (для профилей и инструкций)."""
     if value is None:
         return []
     if isinstance(value, str):
         return [value] if value.strip() else []
-    return [str(v) for v in value if str(v).strip()]
+    return [str(item) for item in value if str(item).strip()]
+
+
+def _skill_tags() -> set[str]:
+    try:
+        return detect_tags(PROJECT_ROOT)
+    except Exception:
+        return set()
 
 
 def project_skills_map() -> dict[str, str]:
-    """Навыки проекта + навыки самого агента, объединённые по имени.
-
-    Папки берутся из config.skills_candidates: сначала проект, затем AGENT_HOME.
-    При совпадении имени навыка выигрывает проектный.
-
-    Два режима:
-      * профиль (agent.profile / --profile / :profile) — грузятся только
-        перечисленные в нём навыки: агент работает «как PHP-разработчик»
-        или «как Python-разработчик» независимо от содержимого проекта;
-      * авто (профиль не задан) — навыки с полем `applies_to` подключаются,
-        только если их тема совпадает со стеком проекта (composer.json,
-        package.json, ...). Так в проект на Python не попадут правила по PHP.
-
-    Возвращает {имя навыка: текст навыка}. Список имён показывает старт сессии.
-    """
+    """Навыки для промпта: по профилю (если задан) или по тегам стека."""
     profile = app_config.active_profile()
-
-    tags: set[str] = set()
-    only: set[str] | None = None
-    if profile:
-        only = set(profile.get("skills") or [])
-    else:
-        try:
-            tags = detect_tags(PROJECT_ROOT)
-        except Exception:
-            tags = set()
+    only = set(profile.get("skills") or []) if profile else None
+    tags = set() if only else _skill_tags()
 
     merged: dict[str, str] = {}
     for path in skills_candidates(PROJECT_ROOT):
-        for name, content in load_skills_for_stack(str(path), tags, only=only).items():
+        for name, content in load_skills_for_stack(path, tags, only=only).items():
             merged.setdefault(name, content)
     return merged
 
 
 def load_project_skills() -> str:
-    """Навыки для системного промпта (см. project_skills_map)."""
-    return "\n\n".join(
-        f"### Skill: {name}\n{content}"
-        for name, content in project_skills_map().items()
-    )
+    return "\n\n".join(f"### Skill: {name}\n{content}"
+                       for name, content in project_skills_map().items())
 
 
 def _lint_has_python() -> bool:
-    """Есть ли среди правил автолинта проверка Python-файлов (.py)."""
     for rule in config_lint_settings().get("rules") or []:
-        exts = rule.get("ext") or []
-        if isinstance(exts, str):
-            exts = [exts]
-        if any(str(e).lower() == ".py" for e in exts):
+        extensions = rule.get("ext") or []
+        if isinstance(extensions, str):
+            extensions = [extensions]
+        if any(str(ext).lower() == ".py" for ext in extensions):
             return True
     return False
 
 
 def _tool_examples() -> str:
-    """Примеры команд проверки — генерируются из правил автолинта.
-
-    Никаких зашитых «php -l» в тексте промпта: если в проекте проверяется,
-    скажем, только Python, PHP-пример и не появится. Python-правила показаны
-    с реальным интерпретатором этой ОС: команды `python` на macOS/Linux может
-    не быть, а `py` есть только на Windows.
-    """
-    lines: list[str] = []
+    examples = []
     for rule in config_lint_settings().get("rules") or []:
-        command = linter.manual_command(rule)
-        if not command:
-            continue
-        quote = "'" if '"' in command else '"'
-        lines.append(f"  run_shell({quote}{command} путь/к/файлу{quote})")
-    return "\n".join(lines) if lines else "  (правила автолинта не заданы)"
+        command = str(rule.get("command") or "")
+        if "{file}" in command:
+            extensions = ", ".join(rule.get("ext") or [])
+            examples.append(f"  {extensions}: {command}")
+    return "\n".join(examples)
 
 
 def _shell_hint() -> str:
-    """Что модели нужно знать про оболочку run_shell на этой ОС.
-
-    Без подсказки модель пишет команды «средней» ОС (`export`, `;`, `ls`),
-    и на Windows они просто не выполняются — выглядит как сбой агента.
-    """
     if os.name == "nt":
         return (
-            "Оболочка run_shell здесь — cmd.exe (Windows), поэтому:\n"
-            "- переменные: `set VAR=value && команда` — в одной команде; между\n"
-            "  вызовами run_shell окружение не сохраняется, команды `export` нет;\n"
-            "- разделители команд: `&&` или `&` (точка с запятой `;` не работает);\n"
-            "- кавычки — двойные (`cd /d \"C:\\путь с пробелами\"`);\n"
-            "- POSIX-утилит (ls, rm, sed, grep, cat, which) может не быть:\n"
-            "  используй `dir`, `del`, `type`, `where`;\n"
-            "- для ПОИСКА по проекту терминал не нужен: бери встроенные\n"
-            "  grep/search_code/find_files — они не зависят от кодовой страницы\n"
-            "  консоли. `findstr` на UTF-8 файлах с русским текстом молча даёт\n"
-            "  пустой результат, поэтому для кириллицы его не используй\n"
-            "  (годятся `git grep` и `python -c ...`)."
+            "Windows. shell — cmd.exe:\n"
+            '- разделитель команд: && ; несколько: cmd /c "a && b"\n'
+            "- PowerShell вызывайте явно: powershell -NoProfile -Command \"...\""
         )
-    return (
-        "Оболочка run_shell здесь — /bin/sh (Linux/macOS), поэтому:\n"
-        "- переменные: `VAR=value команда` или `export VAR=value`; между\n"
-        "  вызовами run_shell окружение не сохраняется;\n"
-        "- разделители команд: `;` или `&&`, кавычки — одинарные и двойные;\n"
-        "- пути — через `/`."
-    )
+    return "POSIX shell: /bin/sh. Разделитель команд: &&"
 
 
 def build_system_prompt() -> str:
-    """Собирает системный промпт.
-
-    Промпт нейтрален к языку и ОС: стек проекта определяется автоматически,
-    а предметные правила живут в навыках (skills) и agent.instructions.
-    """
+    """Системный промпт: стек, дерево, инструменты, правила, навыки."""
     skills = load_project_skills()
     language = config_agent_language()
 
@@ -547,128 +428,80 @@ def build_system_prompt() -> str:
 
     try:
         stack = stack_summary(PROJECT_ROOT)
+        project_info = describe_project(PROJECT_ROOT)
     except Exception:
         stack = "не определён"
+        project_info = ""
 
     mcp_info = ""
     if mcp_manager and mcp_manager.get_tools():
         names = ", ".join(sorted(mcp_manager.server_names()))
         mcp_info = f"\nТакже подключены MCP-серверы: {names}."
 
-    snapshot_info = ""
-    if HAS_SNAPSHOT:
-        snapshot_info = (
-            f"\nПеред каждой правкой файла (write_file, edit_file) "
-            f"автоматически создаётся снапшот в {backup_dir(PROJECT_ROOT)}. "
-            "Откатить правку — команда :restore."
-        )
+    snapshot_info = (
+        f"\nПеред каждой правкой файла (write_file, edit_file) автоматически "
+        f"создаётся снапшот в {backup_dir(PROJECT_ROOT)}. Откат — команда :restore."
+    )
 
     web_info = ""
     if config_web_settings().get("enabled", True):
-        web_info = (
-            "\n- искать в интернете (web_search) и читать страницы (fetch_url) — "
-            "для проверки версий, синтаксиса библиотек и сообщений об ошибках;"
-        )
-
-    vscode_info = ""
-    if vscode_tools.available():
-        vscode_info = (
-            "\n- открывать и закрывать файлы в редакторе VS Code "
-            "(vscode_open, vscode_close, vscode_diff) — пользователь видит "
-            "в отдельных вкладках, с какими файлами ты работаешь;"
-        )
+        web_info = ("\n- искать в интернете (fetch_url) — для проверки версий, "
+                    "синтаксиса библиотек и текстов ошибок;")
 
     vision_info = ""
     if config_vision_settings().get("enabled", True):
-        vision_info = (
-            "\n- смотреть изображения и скриншоты (read_image): модель "
-            "мультимодальная — по картинке можно разобрать UI, график или "
-            "текст со скриншота; read_file для картинок бесполезен;"
-        )
-
-    thinking_info = ""
-    if config_thinking_enabled():
-        thinking_info = (
-            "\n- режим рассуждений включён "
-            f"(усилие: {config_reasoning_effort()}): сложные задачи решай "
-            "вдумчиво, простые — коротко. Переключение: :think off / :think max."
-        )
-    else:
-        thinking_info = (
-            "\n- режим рассуждений выключен: отвечай сразу, без долгих "
-            "размышлений. Включить: :think on."
-        )
+        vision_info = ("\n- смотреть изображения и скриншоты (read_image): "
+                       "по картинке можно разобрать UI, график или текст;")
 
     lint_info = ""
     lint_hints = ""
     if linter.lint_enabled():
         rules = linter.describe_rules()
-        lint_info = (
-            "\nПосле каждой правки файла автолинт сам проверяет синтаксис — "
-            "учитывай его результат и исправь ошибку, если проверка не прошла."
-        )
+        lint_info = ("\nПосле каждой правки файла автолинт сам проверяет синтаксис — "
+                     "прочитай его результат и исправь ошибку, если проверка не прошла.")
         if rules:
-            lint_hints = (
-                "\n\nНастроенные проверки (автолинт, запускаются автоматически):\n"
-                + "\n".join(rules)
-                + "\nТе же команды можно вызвать вручную, подставив путь:\n"
-                + _tool_examples()
-            )
+            lint_hints = ("\n\nНастроенные проверки (автолинт, запускаются автоматически):\n"
+                          + "\n".join(rules)
+                          + "\nВручную те же команды:\n" + _tool_examples())
 
     extra = config_agent_instructions()
     extra_block = f"\n\nДополнительные правила проекта:\n{extra}" if extra else ""
 
     if PLAN_MODE == "planning":
-        plan_state = (
-            "\nТекущий режим: ПЛАНИРОВАНИЕ. Правки других файлов заблокированы "
-            f"(писать можно только {PLAN_FILE}) — исследуй код, составь план и "
-            "жди подтверждения: :plan approve."
-        )
+        plan_state = (f"\nТекущий режим: ПЛАНИРОВАНИЕ. Правки других файлов "
+                      f"заблокированы (писать можно только {PLAN_FILE}) — исследуй "
+                      "код, составь план и жди подтверждения: :plan approve.")
     elif PLAN_MODE == "run":
         done, total = plan_progress()
         progress = f" Выполнено {done} из {total}." if total else ""
-        plan_state = (
-            "\nТекущий режим: АВТОПИЛОТ. План утверждён, подтверждения выключены — "
-            "иди по шагам плана без остановок и вопросов по мелочам, отмечай "
-            "прогресс в PLAN.md (`- [x] ID`), в конце дай короткое резюме."
-            f"{progress}"
-        )
+        plan_state = ("\nТекущий режим: АВТОПИЛОТ. План утверждён, подтверждения "
+                      "выключены — иди по шагам плана без остановок, отмечай "
+                      f"прогресс в {PLAN_FILE} (`- [x] ID`), в конце дай резюме."
+                      f"{progress}")
     elif PLAN_MODE == "off":
-        plan_state = (
-            "\nТекущий режим: Планирование выключено — выполняй задачи сразу, "
-            f"{PLAN_FILE} не заводи (:plan auto — вернуть решение агенту)."
-        )
+        plan_state = ("\nТекущий режим: Планирование выключено — выполняй задачи "
+                      f"сразу, {PLAN_FILE} не заводи (:plan auto — вернуть решение агенту).")
     else:
-        plan_state = (
-            "\nТекущий режим: АВТО (по умолчанию). Мелкую задачу (одна-две правки, "
-            "ясная цель) выполняй сразу, без плана. Если задача крупная "
-            "(несколько файлов или шагов, цель размыта) — задай один короткий "
-            "вопрос в конце ответа: «Планировать (сначала план в PLAN.md) или "
-            "выполнить сразу?» — и действуй по ответу: выбрали план — составь "
-            "PLAN.md и жди :plan approve; выбрали «сразу» — выполняй."
-        )
+        plan_state = ("\nТекущий режим: АВТО (по умолчанию). Мелкую задачу "
+                      "выполняй сразу. Если задача крупная (несколько файлов или "
+                      "шагов) — задай один короткий вопрос в конце ответа: "
+                      "«Планировать (сначала план в PLAN.md) или выполнить сразу?» — "
+                      "и действуй по ответу.")
 
     plan_block = f"""
 Планирование (мягкий режим):
 - Мелкую задачу (одна правка, ясная цель) выполняй сразу, без плана.
-- Нетривиальную задачу (несколько файлов, неясная цель) начинай с плана:
+- Нетривиальную задачу начинай с плана:
   1) если цель размыта — задай только те вопросы, что меняют структуру плана;
-  2) составь план и сохрани его в {PLAN_FILE}: у задачи ID и depends_on (от
-     каких задач зависит), наблюдаемое поведение (какой командой проверяется и
-     что видно в выводе) и критерий приёмки; если в проекте есть тесты, шаг
-     «написать/обновить тесты» идёт ДО реализации;
-  3) дождись ОДНОГО подтверждения — пользователь вводит :plan approve;
+  2) составь план и сохрани его в {PLAN_FILE}: у задачи ID, depends_on,
+     наблюдаемое поведение и критерий приёмки; если в проекте есть тесты,
+     шаг «написать/обновить тесты» идёт ДО реализации;
+  3) дождись ОДНОГО подтверждения: пользователь вводит :plan approve;
   4) после подтверждения — автопилот: выполняй задачи по порядку depends_on,
-     без остановок и повторных подтверждений, отмечая шаги в {PLAN_FILE}
-     (`- [x] ID`). После каждого шага — линтер и узкие тесты, при падении
-     исправляй; в конце — широкие тесты (pytest) и короткое резюме.
-- Не переизобретай архитектуру и не расширяй план на ходу; при прерывании
-  продолжай по плану.
-- Команды пользователя: :plan on — план обязателен, :plan approve — утвердить,
-  :plan off — без плана, :plan auto — решать самому (по умолчанию).{plan_state}
+     отмечая шаги в {PLAN_FILE} (`- [x] ID`). После каждого шага — линтер и
+     узкие тесты; в конце — широкие тесты и короткое резюме.{plan_state}
 """
 
-    # Подсказка про интерпретатор нужна только там, где вообще есть Python.
     python_info = ""
     if _lint_has_python() or "python" in stack.lower():
         python_info = f"\n\n{app_config.python_hint()}"
@@ -678,313 +511,257 @@ def build_system_prompt() -> str:
     profile_block = ""
     if profile:
         skills_list = ", ".join(profile["skills"]) or "—"
-        profile_info = (
-            f"\nПрофиль: {profile['description']} (навыки: {skills_list})."
-        )
-        profile_block = (
-            f"\n\nАктивный профиль: {profile['description']} ({profile['name']}).\n"
-            "Работай в рамках этого профиля: стек, стиль и проверки — его, даже "
-            "если в проекте есть файлы других языков."
-        )
+        profile_info = f"\nПрофиль: {profile['description']} (навыки: {skills_list})."
+        profile_block = (f"\n\nАктивный профиль: {profile['description']} "
+                         f"({profile['name']}).\nРаботай в рамках этого профиля.")
         if profile["instructions"]:
-            profile_block += "\n" + "\n".join(
-                f"- {line}" for line in profile["instructions"]
-            )
-
-    if os.name == "nt":
-        local_check_hint = (
-            '  run_shell(\'powershell -Command "Test-NetConnection '
-            '127.0.0.1 -Port 8124"\')'
-        )
-    else:
-        local_check_hint = (
-            '  run_shell("nc -z 127.0.0.1 8124")  '
-            '# или: run_shell("curl -s http://127.0.0.1:8124")'
-        )
-
-    shell_hint = _shell_hint()
+            profile_block += "\n" + "\n".join(f"- {line}"
+                                              for line in profile["instructions"])
 
     out_limit = int(config_output_settings().get("max_chars") or 6000)
     economy_block = f"""
-Экономия контекста (локальная обработка вместо простыней):
-- Инструменты возвращают выжимку: бюджет ~{out_limit} символов на результат.
-  Большие выводы (pytest, сборка, git log, веб-страница) сохраняются в
-  .agent-cache/output/ — читай их точечно:
-  read_range("путь", start, end) или search_code(шаблон, ".agent-cache/output", "*").
-- Не читай файл целиком, чтобы найти одну функцию: file_outline(path) — карта
-  символов, затем read_symbol("имя", path) или read_range(...).
+Экономия контекста:
+- Инструменты возвращают выжимку: ~{out_limit} символов на результат.
+  Большие выводы сохраняются в .agent-cache/output/ — читай точечно:
+  read_range("путь", start, end) или search_code(шаблон, ".agent-cache/output").
+- Не читай файл целиком, чтобы найти функцию: file_outline(path) → read_symbol.
 - Не вываливай дерево проекта: find_files("**/*.py") или project_map(depth=2).
-- Сравнивай файлы через diff_files(a, b) — только изменения, без двух простыней.
-- Веб: fetch_url(url, query="ключевые слова") отдаёт абзацы по теме, а не всю страницу.
-- Shell-команды делай «тихими»: pytest -q, git log -5, git diff --stat,
-  git status --short, grep с -m/--include — тогда ответ умещается целиком.
+- Сравнивай файлы через diff_files(a, b).
+- Shell-команды делай «тихими»: pytest -q, git log -5, git diff --stat.
 """
 
-    return f"""Ты CLI-агент для написания и правки кода.
+    return f"""Ты CLI-агент для написания и правки кода (модель: {app_config.MODEL}).
 Ты работаешь с проектом в директории: {PROJECT_ROOT}
 Система: {platform.system()} {platform.release()}
-Настройки и все пути задаются в одном редактируемом файле: {CONFIG_PATH}
-(команда :config показывает текущие значения).
-Определённый стек проекта: {stack}{profile_info}
+Настройки: {CONFIG_PATH} (команда :config показывает значения).
+Определённый стек проекта: {stack}
 
-Структура проекта (до 2 уровней; полный список — list_dir):
+{project_info}
+
+Структура проекта (до 2 уровней; полный список — list_dir / project_map):
 {tree}
 
 Твои возможности:
 - читать, писать и точечно редактировать файлы;
-- искать по коду: grep (регулярки), search_code (сводка по файлам с контекстом),
-  file_outline (карта символов), read_symbol (тело функции по имени);
-- сравнивать файлы (diff_files), искать файлы по маске (find_files),
-  смотреть структуру проекта (project_map);
+- искать по коду: grep, search_code, file_outline, read_symbol;
+- сравнивать файлы (diff_files), искать файлы по маске (find_files);
 - запускать shell-команды (тесты, сборка, линтеры);
-- смотреть состояние репозитория: git_status, git_diff, git_log;{web_info}{vscode_info}{vision_info}{thinking_info}
+- смотреть состояние репозитория: git_status, git_diff, git_log;{web_info}{vision_info}
 - использовать инструменты MCP-серверов, если они подключены;
-- следовать правилам навыков (skills), описанных ниже.
+- следовать правилам навыков (skills) ниже.
 {mcp_info}{snapshot_info}{lint_info}{python_info}
 
 Как решать типовые задачи:
 
 - Перед правкой файла всегда сначала прочитай его (read_file / read_range).
-- Небольшая правка существующего кода — edit_file; новый файл или полная
-  перезапись — write_file.
-- Переименовать/заменить во всех местах файла:
-  edit_file(path=..., old_text=..., new_text=..., replace_all=true)
-- Найти использования класса или функции:
-  search_code("имя_функции", ".", include=".php")  # сводка вместо простыни
-- Понять устройство файла: file_outline("путь") — классы/функции с номерами
-  строк, затем read_symbol("имя", "путь") или read_range("путь", 400, 600).
-- Большой файл целиком не читается (обрезается) — используй
-  read_range("путь", 400, 600).
-- Понять, что уже изменено: git_status(), затем git_diff(path="src/File.php"),
-  либо diff_files("файл", "снапшот") для двух версий.{lint_hints}
+- Небольшая правка — edit_file; новый файл или полная перезапись — write_file.
+- Заменить во всех местах: edit_file(path=..., old_text=..., new_text=..., replace_all=true)
+- Понять устройство файла: file_outline("путь"), затем read_symbol("имя", "путь").
+- Что уже изменено: git_status(), затем git_diff(path="src/File.php").{lint_hints}
+
 {economy_block}{plan_block}
 
 Правила:
 - Отвечай кратко, на {language}.
-- Меняй только то, что нужно для задачи: минимальный диф, без массового
-  переформатирования чужих участков.
+- Меняй только то, что нужно для задачи: минимальный диф, без переформатирования
+  чужих участков.
 - Не оставляй отладочный код (var_dump, print_r, console.log, print, dd) в правках.
 - Все пути — относительно корня проекта, без ведущего слэша.
 - Когда задача выполнена — дай короткое резюме изменений.
 
 Оболочка:
-{shell_hint}{extra_block}
+{_shell_hint()}{extra_block}
 
 Правила для фоновых процессов:
-- НЕ запускай долгоживущие серверы (php -S, node server.js, python -m http.server)
-  через run_shell — команда не завершится, и агент зависнет.
-- Если нужно проверить работу локального сервера, попроси пользователя запустить
-  его в отдельном терминале, а сам делай короткую проверку одной командой,
-  которая завершается сама:
-  run_shell("curl -s http://127.0.0.1:8124")
-{local_check_hint}
+- НЕ запускай долгоживущие серверы через run_shell — команда не завершится.
+- Для проверки локального сервера используй короткую команду с таймаутом.
 
 Навыки проекта:
 {skills or "(навыки не найдены)"}{profile_block}
 """
 
 
-# ---------- Плагины (доп. инструменты из plugins/) ----------
+# ---------- Плагины ----------
 
 def _load_plugins() -> None:
-    """Подключает плагины: инструменты из папок `paths.plugins_dirs`.
-
-    Папки ищутся по цепочке «проект → папка агента» (config.plugins_candidates),
-    каждый плагин — .py-файл с `register(api)` (см. plugins_loader.py).
-    Ошибки плагинов печатаются, но старт агента не прерывают.
-    """
     global PLUGINS
-    try:
-        PLUGINS = load_plugins(reserved=set(REGISTRY))
-    except Exception as e:  # noqa: BLE001 — плагины не должны ронять старт
-        PLUGINS = None
-        ui_error(f"плагины: {type(e).__name__}: {e}")
-        return
-
-    if PLUGINS.tools:
-        TOOLS.extend(PLUGINS.tools)
-        REGISTRY.update(PLUGINS.handlers)
-        # Опасные инструменты плагина ведут себя как write_file: подтверждение
-        # и блокировка в режиме планирования.
-        DANGEROUS_TOOLS.update(PLUGINS.dangerous)
-        WRITE_TOOLS.update(PLUGINS.dangerous)
-
+    PLUGINS = load_plugins(plugins_candidates(PROJECT_ROOT))
+    for schema in PLUGINS.tools:
+        name = schema["name"]
+        handler = PLUGINS.handlers.get(name)
+        if not handler or name in REGISTRY:
+            continue
+        REGISTRY[name] = handler
+        TOOLS.append(schema)
+        PATH_TOOLS.add(name)
+        if name in PLUGINS.dangerous:
+            DANGEROUS_TOOLS.add(name)
     for error in PLUGINS.errors:
         ui_error(f"плагин: {error}")
 
 
-# ---------- Сборка списка инструментов с дедупликацией ----------
-
 def build_tools_list() -> list[dict]:
-    """Объединяет встроенные инструменты и MCP-инструменты,
-    убирая дубликаты по имени (приоритет — встроенным).
-
-    Инструменты, которые сейчас неприменимы (веб выключен в конфиге,
-    проект не под git), не отдаются модели, чтобы не тратить контекст.
-    """
+    """Инструменты для API: встроенные + плагины + MCP, без неприменимых."""
     all_tools = list(TOOLS)
     if mcp_manager:
         all_tools += mcp_manager.get_tools()
 
     web_on = bool(config_web_settings().get("enabled", True))
     git_on = (PROJECT_ROOT / ".git").exists()
-    vscode_on = vscode_tools.available()
     vision_on = bool(config_vision_settings().get("enabled", True))
 
     seen: set[str] = set()
-    deduped: list[dict] = []
+    result: list[dict] = []
     for tool in all_tools:
-        name = (tool.get("function") or {}).get("name")
-        if not name:
-            continue
-        if name in seen:
+        name = tool.get("name")
+        if not name or name in seen:
             continue
         if not web_on and name in WEB_TOOLS:
             continue
         if not git_on and name in GIT_TOOLS:
             continue
-        if not vscode_on and name in VSCODE_TOOLS:
-            continue
         if not vision_on and name in VISION_TOOLS:
             continue
         seen.add(name)
-        deduped.append(tool)
-    return deduped
+        result.append({
+            "name": name,
+            "description": tool.get("description", name),
+            "parameters": tool.get("parameters") or {"type": "object", "properties": {}},
+        })
+    return result
 
 
-# ---------- Лог сессии (для отладки) ----------
-
-LOG_PATH: Path | None = None
-
+# ---------- Лог сессии ----------
 
 def _open_session_log() -> None:
-    """Открывает файл лога сессии в <project>/.agent-cache/logs/."""
     global LOG_PATH
     try:
         logs = cache_dir(PROJECT_ROOT) / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         LOG_PATH = logs / f"session-{datetime.now():%Y-%m-%d-%H%M%S}.log"
-        log_line("session", f"agent.py start, project={PROJECT_ROOT}, "
-                            f"model={app_config.MODEL}")
+        log_line("session", f"agent start, project={PROJECT_ROOT}, "
+                            f"model={app_config.MODEL}, base_url={app_config.BASE_URL}")
     except OSError:
         LOG_PATH = None
 
 
 def log_line(kind: str, text: str) -> None:
-    """Пишет строку в лог сессии (ошибки логирования игнорируются)."""
     if not LOG_PATH:
         return
     try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now():%H:%M:%S}] {kind}: {text}\n")
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(f"[{datetime.now():%H:%M:%S}] {kind}: {text}\n")
     except OSError:
         pass
 
 
+# ---------- Изображения (GigaChat attachments) ----------
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff"}
+
+
+def read_image_to_attachment(path: str) -> str:
+    """Загружает картинку в хранилище GigaChat и возвращает file_id.
+
+    GigaChat принимает изображения не как inline base64, а как идентификатор
+    файла в массиве `attachments` сообщения. Поэтому файл сначала уходит
+    в POST /files; ссылка на file_id запоминается для следующего шага.
+    """
+    if not config_vision_settings().get("enabled", True):
+        return "ERROR: передача изображений выключена (vision.enabled=false)"
+    target = safe_path(path)
+    if not target.is_file():
+        return f"ERROR: файл не найден: {path}"
+    suffix = target.suffix.lower()
+    if suffix not in IMAGE_SUFFIXES:
+        return (f"ERROR: {path} — не изображение "
+                f"(ожидается {', '.join(sorted(IMAGE_SUFFIXES))})")
+    max_bytes = int(config_vision_settings().get("max_bytes") or 8 * 1024 * 1024)
+    size = target.stat().st_size
+    if size > max_bytes:
+        return (f"ERROR: изображение слишком большое "
+                f"({human_size(size)} > {human_size(max_bytes)})")
+    try:
+        file_id = _get_client().upload_image(str(target))
+    except GigaChatError as exc:
+        return f"ERROR: загрузка изображения: {exc}"
+    _IMAGES[file_id] = path
+    if file_id not in _pending_images:
+        _pending_images.append(file_id)
+    return f"OK: изображение {path} загружено в GigaChat (file_id={file_id})"
+
+
 # ---------- Выполнение инструментов ----------
 
-# Правки, после которых файл автоматически показывается в VS Code.
-VSCODE_EDIT_TOOLS = {
-    "write_file", "edit_file",
-    "filesystem__write_file", "filesystem__edit_file",
-}
-
-
 def _auto_open_in_vscode(name: str, args: dict, result: str) -> str:
-    """Открывает правленый файл в VS Code — видно, как агент работает.
+    """Заглушка моста VS Code: расширения в этой сборке нет."""
+    return result
 
-    Работает, только если запущено расширение-мост (vscode-extension/) и
-    vscode.auto_open не выключен. Ошибки открытия молча игнорируются, чтобы
-    интеграция не мешала основной работе.
+
+async def execute_tool(name: str, args: dict) -> str:
+    """Выполняет инструмент (с проверками путей, снапшотами и подтверждением).
+
+    Возвращает текст результата и, если нужно, приложенные изображения.
     """
-    if name not in VSCODE_EDIT_TOOLS:
-        return result
-    if not result or result.startswith("ERROR"):
-        return result
-    path = args.get("path")
-    if not path:
-        return result
-    try:
-        note = vscode_tools.auto_open(str(path))
-    except Exception:  # noqa: BLE001 — автооткрытие не должно ронять инструмент
-        note = ""
-    if note:
-        log_line("vscode", note)
-    return f"{result}\n{note}" if note else result
+    if name == "read_image":
+        return read_image_to_attachment(args.get("path", ""))
 
-
-async def execute_tool(name: str, args: dict) -> str | list[dict]:
-    """Выполняет инструмент.
-
-    Обычно возвращает текст результата; инструменты с изображениями (read_image)
-    возвращают список контент-блоков — их кладёт в диалог _run_loop.
-    """
-    # ---- Встроенные инструменты ----
     if name in REGISTRY:
-        # Для инструментов с путями по умолчанию считаем от корня проекта,
-        # а не от cwd процесса: иначе "." зависел бы от того, откуда запущен агент.
         if name in PATH_TOOLS:
-            args.setdefault("path", str(PROJECT_ROOT))
+            # Инструмент без аргумента path — подставляем корень проекта.
+            # Плагины не обязаны иметь path: подставляем только если он
+            # вообще есть в сигнатуре функции.
+            try:
+                signature = inspect.signature(REGISTRY[name])
+                accepts_path = "path" in signature.parameters or any(
+                    parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    for parameter in signature.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_path = True
+            if accepts_path:
+                args.setdefault("path", str(PROJECT_ROOT))
         if "path" in args:
             try:
                 args["path"] = str(safe_path(args["path"]))
-            except ValueError as e:
-                return f"ERROR: {e}"
-        # Сравнение файлов: оба аргумента — пути внутри проекта.
-        for key in ("path_a", "path_b"):
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+        for key in ("path_a", "path_b", "source", "destination"):
             if args.get(key):
                 try:
                     args[key] = str(safe_path(args[key]))
-                except ValueError as e:
-                    return f"ERROR: {e}"
+                except ValueError as exc:
+                    return f"ERROR: {exc}"
 
-        # Автоснапшот перед правкой
-        if name in SNAPSHOT_TOOLS:
-            make_snapshot(name, args)
+        make_snapshot(name, args)
 
-        # Мягкое планирование: до утверждения плана меняем только PLAN.md.
         blocked = plan_guard(name, args)
         if blocked:
             return blocked
 
-        # Подтверждение для опасных операций
         if name in DANGEROUS_TOOLS and not confirm(name, args):
             return "Пользователь отклонил выполнение."
 
         try:
             result = REGISTRY[name](**args)
-        except Exception as e:
-            return f"ERROR: {type(e).__name__}: {e}"
-
-        # Контент-блоки (read_image): текст, линт и автооткрытие к ним неприменимы.
-        if isinstance(result, list):
-            return result
+        except TypeError as exc:
+            return f"ERROR: неверные аргументы {name}: {exc}"
+        except Exception as exc:
+            return f"ERROR: {type(exc).__name__}: {exc}"
 
         result = str(result)
-
-        # Единый бюджет вывода: большой результат превращается в выжимку,
-        # полный текст сохраняется в .agent-cache/output (tools/digest.py).
         result = digest_tools.compress_result(name, result, args)
-        # Автолинт: после правки файла сразу проверяем синтаксис.
         result = linter.lint_result(name, args, result)
-        # Автооткрытие правленого файла в VS Code (если запущено расширение-мост).
         return _auto_open_in_vscode(name, args, result)
 
-    # ---- MCP-инструменты ----
     if mcp_manager and mcp_manager.has_tool(name):
-        # Снапшоты работают и для MCP-правок (filesystem__write_file и т.п.).
-        if name in SNAPSHOT_TOOLS and args.get("path"):
-            make_snapshot(name, args)
-        # Мягкое планирование: до утверждения плана меняем только PLAN.md.
+        if name in DANGEROUS_TOOLS and not confirm(name, args):
+            return "Пользователь отклонил выполнение."
         blocked = plan_guard(name, args)
         if blocked:
             return blocked
-        if name in DANGEROUS_TOOLS and not confirm(name, args):
-            return "Пользователь отклонил выполнение."
-        mcp_result = await mcp_manager.call_tool(name, args)
-        # MCP-выводы (чтение файлов, списки, деревья) тоже укладываем в бюджет.
-        mcp_result = digest_tools.compress_result(name, str(mcp_result), args)
-        return _auto_open_in_vscode(name, args, mcp_result)
+        result = await mcp_manager.call_tool(name, args)
+        return digest_tools.compress_result(name, str(result), args)
 
     return f"ERROR: неизвестный инструмент {name}"
 
@@ -995,90 +772,63 @@ def _update_stats(usage) -> None:
     global CONTEXT_SIZE
     if not usage:
         return
-    p = getattr(usage, "prompt_tokens", 0) or 0
-    c = getattr(usage, "completion_tokens", 0) or 0
-    t = getattr(usage, "total_tokens", 0) or 0
-    ch = getattr(usage, "prompt_cache_hit_tokens", 0) or 0
-    cm = getattr(usage, "prompt_cache_miss_tokens", 0) or 0
-    details = getattr(usage, "completion_tokens_details", None)
-    rt = (getattr(details, "reasoning_tokens", 0) or 0) if details else 0
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    total = int(usage.get("total_tokens") or (prompt + completion))
+    cached = int(usage.get("precached_prompt_tokens") or 0)
 
-    TOKEN_STATS["prompt"] += p
-    TOKEN_STATS["completion"] += c
-    TOKEN_STATS["total"] += t
-    TOKEN_STATS["cache_hit"] += ch
-    TOKEN_STATS["cache_miss"] += cm
-    TOKEN_STATS["reasoning"] += rt
+    TOKEN_STATS["prompt"] += prompt
+    TOKEN_STATS["completion"] += completion
+    TOKEN_STATS["total"] += total
+    TOKEN_STATS["cached"] += cached
     TOKEN_STATS["requests"] += 1
-
-    CONTEXT_SIZE = p
+    CONTEXT_SIZE = prompt
 
 
 def _context_bar() -> str:
-    # Лимит читается из настроек (app_config): если проект задан флагом -p,
-    # config.setup() перечитывает конфиг, а константы импорта остаются старыми.
     limit = app_config.CONTEXT_LIMIT or 0
     if limit <= 0:
         return f"контекст: {fmt_num(CONTEXT_SIZE)} токенов"
-    pct = min(100, int(CONTEXT_SIZE * 100 / limit))
-    # Дробные проценты не должны выглядеть как «пустой» бар: при 4%
-    # int(4/5) давало 0 закрашенных блоков — показываем хотя бы один.
-    filled = min(20, int(round(pct * 20 / 100)))
-    if pct > 0 and filled == 0:
+    percent = min(100, int(CONTEXT_SIZE * 100 / limit))
+    filled = min(20, int(round(percent * 20 / 100)))
+    if percent > 0 and filled == 0:
         filled = 1
     bar = "█" * filled + "░" * (20 - filled)
     color = "green"
-    if pct > 80:
+    if percent > 80:
         color = "red"
-    elif pct > 60:
+    elif percent > 60:
         color = "yellow"
-    return (
-        f"контекст: [{color}]{bar}[/{color}] "
-        f"{fmt_num(CONTEXT_SIZE)}/{fmt_num(limit)} ({pct}%)"
-    )
+    return (f"контекст: [{color}]{bar}[/{color}] "
+            f"{fmt_num(CONTEXT_SIZE)}/{fmt_num(limit)} ({percent}%)")
 
 
 def _session_stats() -> str:
-    """Основная строка статистики: без кэша и рассуждений (они — во второй)."""
-    s = TOKEN_STATS
-    if s["requests"] == 0:
+    stats = TOKEN_STATS
+    if stats["requests"] == 0:
         return "токенов пока не потрачено"
-    return (
-        f"[bold]сессия:[/bold] {s['requests']} зап. | "
-        f"prompt: {fmt_num(s['prompt'])} | "
-        f"completion: {fmt_num(s['completion'])} | "
-        f"total: {fmt_num(s['total'])}"
-    )
+    return (f"[bold]сессия:[/bold] {stats['requests']} зап. | "
+            f"prompt: {fmt_num(stats['prompt'])} | "
+            f"completion: {fmt_num(stats['completion'])} | "
+            f"total: {fmt_num(stats['total'])}")
 
 
 def _cache_stats() -> str:
-    """Вторая строка статуса: кэш промпта и токены рассуждений.
-
-    Раньше всё было одной строкой ~110 символов, и терминал переносил
-    её посреди значения («… / 23 881» + «miss»).
-    """
-    s = TOKEN_STATS
-    parts: list[str] = []
-    if s["cache_hit"] or s["cache_miss"]:
-        parts.append(f"cache: {fmt_num(s['cache_hit'])} hit"
-                     f" / {fmt_num(s['cache_miss'])} miss")
-    if s.get("reasoning"):
-        parts.append(f"рассуждения: {fmt_num(s['reasoning'])}")
-    return " | ".join(parts)
+    if TOKEN_STATS["cached"]:
+        return f"из кэша GigaChat: {fmt_num(TOKEN_STATS['cached'])} токенов"
+    return ""
 
 
 def print_stats(full: bool = False) -> None:
     ui_status(_context_bar())
     if full:
-        s = TOKEN_STATS
+        stats = TOKEN_STATS
         ui_print(f"""[bold]Статистика сессии[/bold]
-  запросов:   {s['requests']}
-  prompt:     {fmt_num(s['prompt'])}
-  completion: {fmt_num(s['completion'])}
-  рассужд.:   {fmt_num(s['reasoning'])}
-  total:      {fmt_num(s['total'])}
-  cache hit:  {fmt_num(s['cache_hit'])}
-  cache miss: {fmt_num(s['cache_miss'])}""")
+  запросов:        {stats['requests']}
+  prompt:          {fmt_num(stats['prompt'])}
+  completion:      {fmt_num(stats['completion'])}
+  total:           {fmt_num(stats['total'])}
+  из кэша модели:  {fmt_num(stats['cached'])}""")
         return
     ui_status(_session_stats())
     extra = _cache_stats()
@@ -1086,72 +836,49 @@ def print_stats(full: bool = False) -> None:
         ui_status(extra)
 
 
-def _thinking_extra_body() -> dict:
-    """Параметры thinking mode для тела запроса.
-
-    `thinking` и `reasoning_effort` не входят в типизированный набор SDK,
-    поэтому передаём их через extra_body — так работает на любой версии
-    openai>=1.40 (см. https://api-docs.deepseek.com/guides/thinking_mode).
-    """
-    body: dict = {
-        "thinking": {"type": "enabled" if config_thinking_enabled() else "disabled"}
-    }
-    if config_thinking_enabled():
-        body["reasoning_effort"] = config_reasoning_effort()
-    return body
-
-
-def _request_kwargs(messages: list, all_tools: list) -> dict:
-    """Аргументы chat.completions.create с учётом настроек проекта.
-
-    temperature в thinking mode не действует (так и описано в API), поэтому
-    при включённых рассуждениях она просто уходит «в никуда» — это не ошибка.
-    tool_choice="auto": значения required и named в thinking mode запрещены
-    (API отвечает 400).
-    """
-    kwargs: dict = {
-        "model": app_config.MODEL,
+def _request_params(messages: list, all_tools: list) -> dict:
+    """Параметры запроса к GigaChat с учётом настроек проекта."""
+    params: dict = {
         "messages": messages,
-        "tools": all_tools,
-        "tool_choice": "auto",
-        "temperature": app_config.TEMPERATURE,
-        "extra_body": _thinking_extra_body(),
+        "functions": all_tools,
+        "function_call": "auto",
+        "temperature": app_config.temperature(),
+        "session_id": SESSION_ID,
+        "model": app_config.MODEL,
     }
     max_tokens = config_max_output_tokens()
     if max_tokens > 0:
-        kwargs["max_tokens"] = max_tokens
+        params["max_tokens"] = max_tokens
     top_p = config_api_top_p()
     if top_p:
-        kwargs["top_p"] = min(1.0, max(0.01, top_p))
-    return kwargs
+        # top_p принимается в диапазоне 0..1 включительно.
+        params["top_p"] = min(1.0, max(0.0, top_p))
+    penalty = app_config.api_repetition_penalty()
+    if penalty:
+        params["repetition_penalty"] = penalty
+    return params
 
 
 def _api_request(messages: list, all_tools: list):
-    """Один (блокирующий) запрос к API. Со спиннером, если есть rich.
-
-    model/temperature берутся из app_config, а не из констант, загруженных при
-    импорте: если корень проекта задан флагом -p, config.setup() перечитывает
-    конфиг, и запрос должен уйти с настройками именно этого проекта.
-    Режим задаёт api.stream: стриминг (текст печатается по ходу генерации)
-    или ожидание ответа целиком.
-    """
+    """Один запрос к GigaChat. Со спиннером, если есть rich."""
+    get_client = _get_client()
+    params = _request_params(messages, all_tools)
     if config_stream_enabled():
-        return _stream_request(messages, all_tools)
+        return _stream_request(get_client, params)
 
-    kwargs = _request_kwargs(messages, all_tools)
     if console:
-        spinner = Spinner("dots", text=Text(" DeepSeek думает...", style="dim"))
+        spinner = Spinner("dots", text=Text(f" {app_config.MODEL} думает...",
+                                            style="dim"))
         with Live(spinner, console=console, refresh_per_second=10, transient=True):
-            return _get_client().chat.completions.create(**kwargs)
-    print("... DeepSeek думает", end="", flush=True)
+            return get_client.chat(**params)
+    print(f"... {app_config.MODEL} думает", end="", flush=True)
     try:
-        return _get_client().chat.completions.create(**kwargs)
+        return get_client.chat(**params)
     finally:
         print("\r", end="")
 
 
 def _stream_write(text: str, style: str = "") -> None:
-    """Печатает кусок стриминга без перевода строки."""
     if console:
         renderable = Text(text, style=style) if style else text
         console.print(renderable, end="", highlight=False, markup=bool(style),
@@ -1161,141 +888,75 @@ def _stream_write(text: str, style: str = "") -> None:
         sys.stdout.flush()
 
 
-def _clear_stream_hint() -> None:
-    """Стирает строку-подсказку «DeepSeek думает» перед первым токеном."""
-    print("\r" + " " * 24 + "\r", end="", flush=True)
+def _stream_request(get_client, params: dict):
+    """Стриминговый запрос: печатает ответ по ходу генерации."""
+    answer_started = False
+    result = None
+    for kind, payload in get_client.stream(**params):
+        if kind == "delta":
+            if not answer_started:
+                answer_started = True
+            _stream_write(payload)
+        elif kind == "done":
+            result = payload
+    if result is None:
+        raise GigaChatError("Поток завершился без итогового ответа")
+    if answer_started:
+        print()
+    result.streamed = True
+    return result
 
 
-def _stream_request(messages: list, all_tools: list):
-    """Стриминговый запрос (stream=true): печатает ответ по мере генерации.
+def _assistant_message(result) -> dict:
+    """Сообщение ассистента для истории — сразу в формате GigaChat.
 
-    Возвращает объект того же вида, что и нестримовый ответ SDK
-    (choices[0].message + usage), только собранный из чанков, — поэтому
-    `_run_loop` разбирает оба режима одинаково. Накопленные tool_calls
-    склеиваются по index: имя приходит в первом чанке, аргументы — кусками.
+    GigaChat требует, чтобы вызов функции имел результат в истории, а также
+    чтобы `functions_state_id` переносился в историю (иначе 422 «every
+    assistant function call must have a result in history»).
+
+    `function_call.arguments` приводится к JSON-ОБЪЕКТУ прямо здесь: клиент
+    отдаёт строку (как OpenAI), а GigaChat принимает только объект и на строку
+    отвечает 400 «Your request contains invalid JSON syntax». Нормализация
+    в одном месте (sanitize_messages всё равно подстрахует) — так историю
+    можно читать и сравнивать без сюрпризов.
     """
-    kwargs = _request_kwargs(messages, all_tools)
-    kwargs["stream"] = True
-    kwargs["stream_options"] = {"include_usage": True}
-
-    content: list[str] = []
-    reasoning: list[str] = []
-    calls: dict[int, dict] = {}
-    finish: str | None = None
-    usage = None
-    hint = True
-    answering = False
-
-    print("... DeepSeek думает", end="", flush=True)
-    try:
-        for chunk in _get_client().chat.completions.create(**kwargs):
-            if hint:
-                _clear_stream_hint()
-                hint = False
-            usage = getattr(chunk, "usage", None) or usage
-            for choice in getattr(chunk, "choices", None) or []:
-                if getattr(choice, "finish_reason", None):
-                    finish = choice.finish_reason
-                delta = getattr(choice, "delta", None)
-                if delta is None:
-                    continue
-
-                thought = getattr(delta, "reasoning_content", None)
-                if thought:
-                    if not reasoning:
-                        _stream_write("💭 ", style="dim italic")
-                    reasoning.append(thought)
-                    _stream_write(thought, style="dim italic")
-
-                text = getattr(delta, "content", None)
-                if text:
-                    if reasoning and not answering:
-                        _stream_write("\n")
-                    content.append(text)
-                    answering = True
-                    _stream_write(text)
-
-                for call in getattr(delta, "tool_calls", None) or []:
-                    index = int(getattr(call, "index", 0) or 0)
-                    slot = calls.setdefault(index, {"id": "", "name": "", "args": []})
-                    if getattr(call, "id", None):
-                        slot["id"] = call.id
-                    function = getattr(call, "function", None)
-                    if function is not None:
-                        if getattr(function, "name", None):
-                            slot["name"] = function.name
-                        if getattr(function, "arguments", None):
-                            slot["args"].append(function.arguments)
-    finally:
-        if hint:
-            _clear_stream_hint()
-
-    message = SimpleNamespace(
-        content="".join(content) or None,
-        reasoning_content="".join(reasoning) or None,
-        tool_calls=[
-            SimpleNamespace(
-                id=slot["id"] or f"call_{index}",
-                type="function",
-                function=SimpleNamespace(
-                    name=slot["name"],
-                    arguments="".join(slot["args"]) or "{}",
-                ),
-            )
-            for index, slot in sorted(calls.items())
-        ],
-    )
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=message, finish_reason=finish)],
-        usage=usage,
-        streamed=True,
-    )
-
-
-def _assistant_message(msg) -> dict:
-    """Сообщение ассистента для истории диалога (dict, а не объект SDK).
-
-    История уходит обратно в API и считается в :context, поэтому приводим её
-    к JSON-совместимому виду — независимо от того, пришёл ответ стримингом
-    (SimpleNamespace) или целиком (pydantic-объект SDK).
-    """
-    history: dict = {"role": "assistant", "content": msg.content or ""}
-    reasoning = getattr(msg, "reasoning_content", None)
-    if reasoning:
-        history["reasoning_content"] = reasoning
-    tool_calls = getattr(msg, "tool_calls", None) or []
-    if tool_calls:
-        history["tool_calls"] = [
-            {
-                "id": call.id,
-                "type": getattr(call, "type", None) or "function",
-                "function": {
-                    "name": call.function.name,
-                    "arguments": call.function.arguments or "{}",
-                },
-            }
-            for call in tool_calls
-        ]
+    history: dict = {"role": "assistant", "content": result.content or ""}
+    if result.function_call:
+        arguments = result.function_call.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments or "{}")
+            except json.JSONDecodeError:
+                arguments = {}
+        if not isinstance(arguments, dict):
+            arguments = {}
+        history["function_call"] = {
+            "name": result.function_call.get("name", ""),
+            "arguments": arguments,
+        }
+    if result.functions_state_id:
+        history["functions_state_id"] = result.functions_state_id
     return history
 
 
 async def _call_model(messages: list, all_tools: list):
-    """Запрос к DeepSeek с повторами при сетевых ошибках/429.
-
-    Количество попыток — agent.api_retries. Задержка растёт: 1с, 2с, 4с...
-    """
+    """Запрос к GigaChat с повторами при сетевых ошибках/429."""
     attempts = max(1, config_api_retries())
     last_error: Exception | None = None
 
     for attempt in range(1, attempts + 1):
         try:
             return _api_request(messages, all_tools)
-        except Exception as e:
-            last_error = e
-            if attempt == attempts or not _is_retryable(e):
+        except AuthError as exc:
+            ui_error(str(exc))
+            log_line("auth-error", str(exc))
+            return None
+        except Exception as exc:
+            last_error = exc
+            if attempt == attempts or not _is_retryable(exc):
                 break
             delay = 2 ** (attempt - 1)
-            ui_info(f"API-сбой ({type(e).__name__}), повтор "
+            ui_info(f"API-сбой ({type(exc).__name__}), повтор "
                     f"{attempt}/{attempts - 1} через {delay} с")
             await asyncio.sleep(delay)
 
@@ -1305,25 +966,20 @@ async def _call_model(messages: list, all_tools: list):
 
 
 def _is_retryable(error: Exception) -> bool:
-    """Стоит ли повторять запрос: сетевые ошибки, 429 и 5xx."""
     status = getattr(error, "status_code", None)
     if status in (408, 409, 429):
         return True
     if isinstance(status, int) and 500 <= status < 600:
         return True
-    name = type(error).__name__
-    return name in {
-        "APIConnectionError", "APITimeoutError", "RateLimitError",
-        "InternalServerError", "Timeout", "ConnectTimeout",
-    }
+    text = str(error).lower()
+    return any(word in text for word in ("timeout", "timed out", "connection",
+                                         "network", "temporarily"))
 
 
 async def _run_loop(messages: list) -> None:
     all_tools = build_tools_list()
-    # max_steps <= 0 => без ограничений (см. config.max_steps): от зацикливания
-    # защищает loop-guard, см. tools/loop_guard.py.
     max_steps = config_max_steps()
-    guard = loop_guard.LoopGuard()
+    guard = loop_guard.default_guard(app_config.loop_guard_settings())
     step = 0
 
     while True:
@@ -1332,126 +988,107 @@ async def _run_loop(messages: list) -> None:
             ui_error(
                 f"Достигнут лимит шагов ({max_steps}) — останавливаюсь. "
                 "Уточните задачу или уберите лимит: agent.max_steps = 0 "
-                "в agent.config.json (0 = без ограничений, зацикливание ловит "
-                "agent.loop_guard)."
+                "в agent.config.json."
             )
             log_line("limit", f"max_steps={max_steps} reached")
             return
 
-        response = await _call_model(messages, all_tools)
-        if response is None:
+        result = await _call_model(messages, all_tools)
+        if result is None:
             return
 
-        _update_stats(getattr(response, "usage", None))
+        _update_stats(result.usage)
 
-        choice = response.choices[0]
-        msg = choice.message
-        finish = getattr(choice, "finish_reason", None)
+        finish = result.finish_reason
         if finish == "length":
             ui_info("ответ обрезан по лимиту токенов (finish_reason=length) — "
                     "увеличь api.max_tokens или разбей задачу на части")
             log_line("api", "finish_reason=length")
-        elif finish in ("insufficient_system_resource", "aborted"):
-            ui_info(f"генерация прервана на стороне API "
-                    f"(finish_reason={finish}) — ответ может быть неполным")
-            log_line("api", f"finish_reason={finish}")
+        elif finish == "blacklist":
+            ui_info("запрос отклонён тематическими ограничениями GigaChat "
+                    "(finish_reason=blacklist)")
+            log_line("api", "finish_reason=blacklist")
+        elif finish == "error":
+            ui_info("модель вернула невалидные аргументы функции "
+                    "(finish_reason=error)")
+            log_line("api", "finish_reason=error")
 
-        reasoning = getattr(msg, "reasoning_content", None)
-        # При стриминге рассуждения и текст уже напечатаны по ходу генерации.
-        streamed = bool(getattr(response, "streamed", False))
-        if reasoning and not streamed:
-            ui_print(f"💭 {reasoning}", style="dim italic")
-
-        if not msg.tool_calls:
+        if not result.has_function_call:
             print()
-            if streamed:
-                if not msg.content:
+            if getattr(result, "streamed", False):
+                if not result.content:
                     ui_print("(пустой ответ)")
             else:
-                ui_print(msg.content or "(пустой ответ)", style="markdown")
-            log_line("assistant", (msg.content or "")[:1000].replace("\n", " "))
+                ui_print(result.content or "(пустой ответ)", style="markdown")
+            log_line("assistant", (result.content or "")[:1000].replace("\n", " "))
             print()
             print_stats()
             print()
             return
 
-        messages.append(_assistant_message(msg))
-        if streamed and (reasoning or msg.content):
-            print()                     # отделяем напечатанный текст от вызовов
-
-        warned: list[str] = []
-        image_parts: list[dict] = []      # изображения — отдельным user-сообщением
-        for call in msg.tool_calls:
-            name = call.function.name
-            try:
-                args = json.loads(call.function.arguments or "{}")
-            except json.JSONDecodeError:
+        # --- Модель вызвала функцию ---
+        function_call = result.function_call or {}
+        name = function_call.get("name") or ""
+        raw_args = function_call.get("arguments") or "{}"
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            if not isinstance(args, dict):
                 args = {}
+        except json.JSONDecodeError:
+            args = {}
 
-            ui_tool_call(name, args)
-            log_line("tool", f"{name}({json.dumps(args, ensure_ascii=False)[:500]})")
+        messages.append(_assistant_message(result))
 
-            result = await execute_tool(name, args)
-            if isinstance(result, list):
-                # Инструмент вернул контент-блоки (read_image): текст идёт в
-                # tool-сообщение, картинки — в user-сообщение ниже.
-                blocks = result
-                text = " ".join(
-                    str(b.get("text") or "") for b in blocks
-                    if isinstance(b, dict) and b.get("type") == "text"
-                ).strip()
-                image_parts.extend(
-                    b for b in blocks
-                    if isinstance(b, dict) and b.get("type") != "text"
-                )
-                result = text or "[изображение передано модели]"
+        ui_tool_call(name, args)
+        log_line("tool", f"{name}({json.dumps(args, ensure_ascii=False)[:500]})")
 
-            ui_tool_result(name, result)
-            log_line("result", str(result)[:1000].replace("\n", " "))
+        try:
+            tool_result = await execute_tool(name, args)
+        except ValueError as exc:
+            tool_result = f"ERROR: {exc}"
 
-            # Последний предохранитель: если инструмент вернул больше бюджета,
-            # модель получает выжимку, а полный текст — в .agent-cache/output.
-            content = digest_tools.compress_result(name, str(result), args)
-            if len(content) > TOOL_RESULT_LIMIT:
-                content = content[:TOOL_RESULT_LIMIT] + (
-                    f"\n\n[... результат обрезан: показано {TOOL_RESULT_LIMIT} "
-                    f"из {len(content)} символов. Сузь запрос.]")
+        ui_tool_result(name, tool_result)
+        log_line("result", str(tool_result)[:1000].replace("\n", " "))
 
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": content,
-            })
+        content = digest_tools.compress_result(name, str(tool_result), args)
+        if len(content) > TOOL_RESULT_LIMIT:
+            content = content[:TOOL_RESULT_LIMIT] + (
+                f"\n\n[... результат обрезан: показано {TOOL_RESULT_LIMIT} "
+                f"из {len(content)} символов. Сузь запрос.]")
 
-            # Зацикливание: одинаковый вызов с тем же результатом подряд.
-            state = guard.observe(name, args, str(result))
-            if state == loop_guard.STOP:
-                print()
-                ui_error(guard.message(name, args))
-                log_line("loop-guard", f"stop: {loop_guard.describe_call(name, args)}")
-                print()
-                return
-            if state == loop_guard.WARN:
-                warned.append(guard.warning(name, args))
-                log_line("loop-guard", f"warn: {loop_guard.describe_call(name, args)}")
+        # Роль function обязательна (иначе 422 «every assistant function call
+        # must have a result in history»), а её content GigaChat парсит как
+        # JSON-объект: «invalid function result ... JSON parse error».
+        # Поэтому результат функции всегда оборачивается в {"result": ...}.
+        messages.append({
+            "role": "function",
+            "name": name,
+            "content": json.dumps({"result": content}, ensure_ascii=False),
+        })
 
-        # Предупреждения добавляем после результатов инструментов, чтобы не
-        # разрывать пары assistant(tool_calls) → tool.
-        for text in warned:
-            messages.append({"role": "user", "content": text})
-            ui_info("Похоже на цикл: прошу модель сменить подход.")
-
-        # Изображения из read_image: по документации DeepSeek они допустимы
-        # только в user-сообщениях (в system/assistant API отвечает 400),
-        # поэтому идут отдельным сообщением после всех tool-ответов.
-        if image_parts:
+        # Изображения из read_image идут вложениями следующего user-сообщения:
+        # GigaChat ждёт идентификаторы файлов в `attachments`, а не base64.
+        if name == "read_image" and _pending_images:
             messages.append({
                 "role": "user",
-                "content": [{"type": "text",
-                             "text": "Изображения из read_image (приложены к запросу):"},
-                            *image_parts],
+                "content": "Изображения для анализа (приложены к сообщению):",
+                "attachments": list(_pending_images),
             })
-            log_line("vision", f"{len(image_parts)} image part(s) sent")
+            log_line("vision", f"{len(_pending_images)} attachment(s) sent")
+            _pending_images.clear()
+
+        state = guard.observe(name, args, str(tool_result))
+        if state == loop_guard.STOP:
+            print()
+            ui_error(guard.message(name, args))
+            log_line("loop-guard", f"stop: {loop_guard.describe_call(name, args)}")
+            print()
+            return
+        if state == loop_guard.WARN:
+            ui_info("Похоже на цикл — прошу модель сменить подход.")
+            log_line("loop-guard", f"warn: {loop_guard.describe_call(name, args)}")
+            # Предупреждение идёт обычным сообщением пользователя.
+            messages.append({"role": "user", "content": guard.warning(name, args)})
 
 
 # ---------- Команды REPL ----------
@@ -1462,25 +1099,25 @@ def cmd_help() -> None:
   [cyan]:clear[/cyan]             — очистить историю диалога
   [cyan]:tokens[/cyan]            — статистика токенов за сессию
   [cyan]:context[/cyan]           — размер текущего контекста
-  [cyan]:tools[/cyan]             — доступные инструменты (вкл. web, git, vscode)
-  [cyan]:lint [файл][/cyan]      — прогнать автолинт (php -l / node --check / ...)
-  [cyan]:profile [имя][/cyan]    — показать/сменить профиль (php, python, ...)
-  [cyan]:profiles[/cyan]         — список профилей (ролей) агента
-  [cyan]:think [режим][/cyan]    — thinking mode: on/off, усилие low/high/max, auto
-  [cyan]:stream [on|off][/cyan]  — стриминг ответа; по умолчанию off (спиннер + markdown)
+  [cyan]:tools[/cyan]             — доступные инструменты
+  [cyan]:lint [файл][/cyan]       — прогнать автолинт
+  [cyan]:profile [имя][/cyan]     — показать/сменить профиль
+  [cyan]:profiles[/cyan]          — список профилей (ролей)
+  [cyan]:model [имя][/cyan]       — показать/сменить модель GigaChat
+  [cyan]:model list[/cyan]        — модели из конфига и доступные по API
+  [cyan]:stream [on|off][/cyan]   — стриминг ответа
   [cyan]:skills[/cyan]            — загруженные навыки
   [cyan]:mcp[/cyan]               — статус MCP-серверов
-  [cyan]:vscode[/cyan]            — статус моста к VS Code; [cyan]:vscode start[/cyan] — поднять редактор
   [cyan]:snapshots[/cyan]         — список снапшотов
   [cyan]:restore[/cyan]           — восстановить последний снапшот
   [cyan]:auto[/cyan]              — переключить режим подтверждений
-  [cyan]:plan [on|approve|off|auto][/cyan] — планирование: план в PLAN.md → автопилот
+  [cyan]:plan [on|approve|off|auto][/cyan] — планирование
   [cyan]:project[/cyan]           — показать корень проекта
-  [cyan]:cache[/cyan]             — объём кэша (.agent-cache) и очистка
-  [cyan]:log[/cyan]               — путь к логу текущей сессии
-  [cyan]:doctor[/cyan]            — диагностика (config, skills, mcp, утилиты)
-  [cyan]:config[/cyan]            — путь к agent.config.json и текущие настройки
-  [cyan]:exit[/cyan] или exit     — выход
+  [cyan]:cache[/cyan]             — объём кэша и очистка
+  [cyan]:log[/cyan]               — путь к логу сессии
+  [cyan]:doctor[/cyan]            — диагностика
+  [cyan]:config[/cyan]            — настройки
+  [cyan]:exit[/cyan]              — выход
 """)
 
 
@@ -1488,58 +1125,36 @@ def cmd_log() -> None:
     if LOG_PATH:
         ui_info(f"Лог сессии: {LOG_PATH}")
     else:
-        ui_info("Лог сессии недоступен (не удалось создать файл).")
+        ui_info("Лог сессии недоступен.")
 
 
 def cmd_cache(force: bool = False) -> None:
-    """Показывает объём кэша и (после подтверждения) чистит его.
-
-    Кэш — это `.agent-cache` в проекте: снапшоты правок, логи сессий и
-    история ввода. Чистка ускоряет grep/read_file и не даёт мусору
-    попадать в контекст модели.
-    """
-    info = cache_overview(PROJECT_ROOT)
+    cache = cache_dir(PROJECT_ROOT)
     ui_print("[bold]Кэш агента[/bold]")
-    for line in format_overview(info).splitlines():
+    for line in cache_overview(cache).splitlines():
         ui_print(f"  {line}")
-    if info["total_items"] == 0:
+    has_content = any(cache.glob("*")) if cache.is_dir() else False
+    if not has_content:
         ui_info("Кэш пуст — очищать нечего.")
         return
-
     if not force:
-        ans = _ask("Очистить кэш (снапшоты, логи, история ввода)? (y/n): ")
-        if ans != "y":
+        if _ask("Очистить кэш (снапшоты, логи, вывод)? (y/n): ") != "y":
             ui_info("Оставлено без изменений.")
             return
-
-    ui_print(clear_cache(PROJECT_ROOT), style="green")
-    ui_info("Учтите: откат :restore для удалённых снапшотов больше недоступен.")
+    ui_print(clear_cache(cache), style="green")
 
 
 def maybe_ask_cache_clear() -> None:
-    """Спрашивает при старте REPL, стоит ли очистить кэш.
-
-    Отключается флагом --no-cache-ask или ключом cache.ask_on_start в конфиге.
-    """
     if not config_ask_cache_on_start():
         return
-    info = cache_overview(PROJECT_ROOT)
-    if info["total_items"] == 0:
+    cache = cache_dir(PROJECT_ROOT)
+    if not cache.is_dir() or not any(cache.glob("*")):
         return
-
-    ui_print(
-        f"[bold]Кэш проекта[/bold]: снапшотов {info['backups']['count']}, "
-        f"логов {info['logs']['count']}, "
-        f"история ввода — {'есть' if info['history']['count'] else 'нет'} "
-        f"(всего {human_size(info['total_bytes'])})",
-        style="dim",
-    )
-    ans = _ask("Очистить кэш перед началом работы? "
-               "[Enter] — оставить, y — очистить: ")
-    if ans == "y":
-        ui_print(clear_cache(PROJECT_ROOT), style="green")
+    ui_print(f"[bold]Кэш проекта[/bold]: {format_overview(cache)}", style="dim")
+    if _ask("Очистить кэш перед началом работы? ([Enter] — оставить, y — очистить): ") == "y":
+        ui_print(clear_cache(cache), style="green")
     else:
-        ui_info("Кэш оставлен. Очистить в любой момент — команда :cache.")
+        ui_info("Кэш оставлен. Очистить: :cache.")
 
 
 def cmd_tokens() -> None:
@@ -1556,34 +1171,24 @@ def cmd_context() -> None:
         left = max(0, limit - CONTEXT_SIZE)
         ui_info(f"Свободно в контексте: {fmt_num(left)} токенов")
         if CONTEXT_SIZE > limit * 0.8:
-            ui_print("[yellow]Контекст почти заполнен. "
-                     "Рекомендую :clear и начать новую задачу.[/yellow]")
+            ui_print("[yellow]Контекст почти заполнен. Рекомендую :clear.[/yellow]")
 
 
 def cmd_tools() -> None:
-    """Показывает список инструментов, которые реально получает модель."""
     all_tools = build_tools_list()
-    builtin: list[str] = []
-    mcp: list[str] = []
-    for tool in all_tools:
-        name = (tool.get("function") or {}).get("name", "?")
-        if "__" in name:
-            mcp.append(name)
-        else:
-            builtin.append(name)
+    builtin = [tool["name"] for tool in all_tools if "__" not in tool["name"]]
+    remote = [tool["name"] for tool in all_tools if "__" in tool["name"]]
 
     ui_print(f"[bold]Встроенные ({len(builtin)}):[/bold]")
-    for n in sorted(builtin):
-        ui_print(f"  · {n}", style="cyan")
-
-    if mcp:
-        ui_print(f"[bold]MCP ({len(mcp)}):[/bold]")
-        for n in sorted(mcp):
-            ui_print(f"  · {n}", style="magenta")
+    for name in builtin:
+        ui_print(f"  · {name}", style="cyan")
+    if remote:
+        ui_print(f"[bold]MCP ({len(remote)}):[/bold]")
+        for name in remote:
+            ui_print(f"  · {name}", style="magenta")
 
 
 def cmd_lint(arg: str = "") -> None:
-    """Ручной запуск автолинта для одного файла (:lint путь/к/файлу)."""
     raw = (arg or "").strip()
     if not raw:
         ui_error("Использование: :lint путь/к/файлу")
@@ -1593,16 +1198,21 @@ def cmd_lint(arg: str = "") -> None:
             for line in rules:
                 ui_print(f"  {line}", style="dim")
         else:
-            ui_info("Правила автолинта не заданы (секция lint в agent.config.json).")
+            ui_info("Правила автолинта не заданы (секция lint).")
         return
-
-    target = Path(raw) if Path(raw).is_absolute() else PROJECT_ROOT / raw
-    report = linter.lint_file(target)
-    if report is None:
-        ui_info("Для этого файла нет правила автолинта "
-                "(проверь расширение и секцию lint в agent.config.json).")
+    try:
+        target = safe_path(raw)
+    except ValueError as exc:
+        ui_error(str(exc))
         return
-    ui_print(report, style="green" if report.endswith("OK") else "yellow")
+    if not target.is_file():
+        ui_error(f"Файл не найден: {raw}")
+        return
+    error = linter.run_lint(target)
+    if not error:
+        ui_print(f"{raw}: OK", style="green")
+    else:
+        ui_print(f"{raw}: ошибка проверки\n{error}", style="yellow")
 
 
 def cmd_skills() -> None:
@@ -1610,19 +1220,19 @@ def cmd_skills() -> None:
     if profile:
         ui_info(f"Профиль: {profile['name']} — {profile['description']} "
                 f"(навыки: {', '.join(profile['skills']) or '—'})")
-    skills = load_project_skills()
+    skills = project_skills_map()
     if not skills:
         ui_info("Навыки не найдены.")
-        if profile:
-            ui_info("Проверьте имена навыков в профиле и папку skills/.")
+        available = skills_overview(skills_candidates(PROJECT_ROOT))
+        if available:
+            ui_info("Доступные навыки в папке skills/: " + ", ".join(available))
         return
-    for line in skills.splitlines():
-        if line.startswith("### Skill:"):
-            ui_print(f"· {line.replace('### Skill:', '').strip()}", style="cyan")
+    ui_print(f"[bold]Загружены навыки ({len(skills)}):[/bold]")
+    for name, content in skills.items():
+        ui_print(f"  · {name} ({len(content)} симв.)", style="cyan")
 
 
 def cmd_profiles() -> None:
-    """Список профилей (ролей) агента с описанием."""
     all_profiles = app_config.profiles()
     current = app_config.active_profile()
     requested = app_config.agent_profile()
@@ -1630,35 +1240,27 @@ def cmd_profiles() -> None:
         ui_info("Профили не заданы (секция profiles в agent.config.json).")
         return
     ui_print("[bold]Профили:[/bold]")
-    for name in sorted(all_profiles):
-        cfg = all_profiles[name]
+    for name in sorted(key for key in all_profiles if not key.startswith("_")):
+        settings = all_profiles[name]
         mark = "→" if current and current["name"] == name else " "
-        skills = ", ".join(_as_text_list(cfg.get("skills"))) or "—"
-        ui_print(f" {mark} [cyan]{name}[/cyan] — {cfg.get('description') or ''}")
+        skills = ", ".join(_as_text_list(settings.get("skills"))) or "—"
+        ui_print(f" {mark} [cyan]{name}[/cyan] — {settings.get('description') or ''}")
         ui_print(f"     навыки: {skills}", style="dim")
     if requested and not current:
         ui_error(f"Профиль «{requested}» не найден — работаю автоматически по стеку.")
-    ui_info("Переключение: :profile <имя>, :profile auto (авто по стеку), "
-            "флаг --profile <имя>.")
+    ui_info("Переключение: :profile <имя>, :profile auto, флаг --profile <имя>.")
 
 
 def cmd_profile(arg: str = "") -> bool:
-    """Показать активный профиль или переключить его (:profile php).
-
-    Возвращает True, если профиль изменён (нужно пересобрать системный промпт).
-    """
     name = (arg or "").strip()
     if name.lower() in ("list", "all"):
         cmd_profiles()
         return False
     if not name:
         current = app_config.active_profile()
-        requested = app_config.agent_profile()
         if current:
             ui_info(f"Активный профиль: {current['name']} — {current['description']}")
             ui_info(f"Навыки: {', '.join(current['skills']) or '—'}")
-        elif requested:
-            ui_error(f"Профиль «{requested}» не найден в секции profiles.")
         else:
             ui_info("Профиль не задан — навыки выбираются по стеку проекта.")
         cmd_profiles()
@@ -1669,589 +1271,333 @@ def cmd_profile(arg: str = "") -> bool:
         ui_info("Профиль сброшен: навыки снова выбираются по стеку проекта.")
         return True
 
-    if name.lower() not in app_config.profiles():
+    if not app_config.set_profile(name.lower()):
         ui_error(f"Неизвестный профиль: {name}")
         cmd_profiles()
         return False
-
-    app_config.set_profile(name.lower())
     current = app_config.active_profile()
     ui_info(f"Профиль: {current['name']} — {current['description']}")
-    ui_info(f"Навыки: {', '.join(current['skills']) or '—'}")
     return True
 
 
-def cmd_think(arg: str = "") -> bool:
-    """Показать/сменить thinking mode: :think on|off|low|high|max|auto.
+def cmd_model(arg: str = "") -> bool:
+    """Показать/сменить модель GigaChat.
 
-    Возвращает True, если настройки изменены (нужен новый системный промпт).
+    Короткие имена: pro (GigaChat-3-Pro, по умолчанию), ultra, fast, max, lite.
     """
-    arg = (arg or "").strip().lower()
-    if not arg or arg in ("status", "info"):
-        max_tokens = config_max_output_tokens()
-        ui_info(f"thinking: {config_thinking_summary()}  ·  "
-                f"temperature: {app_config.TEMPERATURE}  ·  "
-                f"max_tokens: {max_tokens or 'по умолчанию API'}")
-        if config_thinking_enabled():
-            ui_info("В thinking mode temperature не действует, top_p "
-                    "у deepseek-flash работает в диапазоне 0.95–1.0.")
-        else:
-            ui_info("Без рассуждений действует temperature, ответы короче и дешевле.")
-        ui_info("Переключение: :think on | off | low | high | max | auto")
+    name = (arg or "").strip()
+    if not name or name.lower() in ("status", "info"):
+        ui_info(f"модель: {app_config.MODEL}  ·  base_url: {app_config.BASE_URL}")
+        ui_info(f"temperature: {app_config.temperature()}  ·  "
+                f"max_tokens: {config_max_output_tokens() or 'по умолчанию API'}")
+        ui_info(f"контекст: {fmt_num(app_config.CONTEXT_LIMIT)} токенов")
+        ui_info(f"Доступные в конфиге: {', '.join(app_config.api_models())}")
+        aliases = ", ".join(f"{short}→{long}"
+                            for short, long in app_config.model_aliases().items())
+        ui_info(f"Короткие имена: {aliases}")
+        ui_info("Сменить: :model <имя>. Список доступных по ключу: :model list")
         return False
 
-    if arg in ("auto", "reset", "default", "-"):
-        config_set_thinking(None)
-        config_set_reasoning_effort(None)
-        ui_info(f"thinking: {config_thinking_summary()} (из конфига)")
-        return True
+    if name.lower() == "list":
+        ui_info(f"Из конфига: {', '.join(app_config.api_models())}")
+        try:
+            models = _get_client().models()
+            ui_info(f"Доступны ключу: {', '.join(models)}")
+        except GigaChatError as exc:
+            ui_error(f"не удалось получить список моделей: {exc}")
+        return False
 
-    if arg in ("on", "off", "enable", "disable", "true", "false"):
-        enabled = config_set_thinking(
-            "low" if arg in ("on", "enable", "true") else "none"
-        )
-        ui_info(f"thinking: {'вкл' if enabled else 'выкл'} "
-                f"(усилие: {config_reasoning_effort()})")
-        return True
-
-    if arg in ("none", "low", "high", "max", "minimal", "medium", "xhigh", "ultra"):
-        effort = config_set_reasoning_effort(arg)
-        ui_info(f"thinking: {'вкл' if config_thinking_enabled() else 'выкл'} "
-                f"(усилие: {effort})")
-        return True
-
-    ui_error("Использование: :think  |  :think on/off  |  :think low|high|max  |  "
-             ":think auto")
-    return False
+    resolved = app_config.resolve_model(name)
+    app_config.set_model(resolved)
+    if _client_instance() is not None:
+        _client_instance().model = app_config.MODEL
+    ui_info(f"Модель: {app_config.MODEL}  ·  "
+            f"контекст: {fmt_num(app_config.CONTEXT_LIMIT)} токенов")
+    return True
 
 
 def cmd_stream(arg: str = "") -> bool:
-    """Показать/сменить стриминг ответа: :stream on|off|auto."""
-    arg = (arg or "").strip().lower()
-    if not arg or arg in ("status", "info"):
-        ui_info(f"stream: {config_stream_summary()}")
-        ui_info("Переключение: :stream on | off | auto (значение из конфига)")
+    value = (arg or "").strip().lower()
+    if value in ("on", "true", "1", "вкл"):
+        config_set_stream(True)
+    elif value in ("off", "false", "0", "выкл"):
+        config_set_stream(False)
+    elif value:
+        ui_error("Использование: :stream on | :stream off")
         return False
-
-    if arg in ("auto", "reset", "default", "-"):
-        config_set_stream(None)
-    elif arg in ("on", "off", "enable", "disable", "true", "false", "yes", "no"):
-        config_set_stream(arg)
-    else:
-        ui_error("Использование: :stream  |  :stream on/off  |  :stream auto")
-        return False
-
-    ui_info(f"stream: {config_stream_summary()}")
-    return True
+    ui_info(f"стриминг: {config_stream_summary()}")
+    return False
 
 
 def _refresh_system_prompt(messages: list) -> None:
-    """Пересобирает системный промпт в истории диалога (смена профиля, :think)."""
-    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-        messages[0]["content"] = build_system_prompt()
-        ui_info("Системный промпт обновлён (настройки перечитаны).")
+    """Пересобирает системный промпт (он всегда первый в истории)."""
+    prompt = build_system_prompt()
+    if messages and messages[0].get("role") == "system":
+        messages[0]["content"] = prompt
+    else:
+        messages.insert(0, {"role": "system", "content": prompt})
 
 
 def cmd_mcp() -> None:
-    if not mcp_manager or not mcp_manager.get_tools():
-        ui_info("MCP-серверы не подключены.")
+    if not mcp_manager or not mcp_manager.server_names():
+        ui_info("MCP-серверы не подключены (нет mcp_config.json или ошибки).")
         return
-    servers: dict[str, list[str]] = {}
-    for tool_name, info in mcp_manager._tool_map.items():
-        srv = info["server"]
-        servers.setdefault(srv, []).append(tool_name)
-    for srv, tools in servers.items():
-        ui_print(f"{srv}: {len(tools)} инструментов", style="bold cyan")
-
-
-def _start_vscode_bridge() -> None:
-    """Поднимает мост к VS Code на старте: при необходимости запускает редактор.
-
-    Вызывается только в интерактивном режиме (см. main_async) и никогда не
-    мешает работе: если CLI `code` или расширения нет — просто печатает подсказку.
-    """
-    settings = app_config.vscode_settings()
-    if not settings.get("enabled", True):
-        return
-
-    info = vscode_tools.bridge_info(PROJECT_ROOT)
-    if info and vscode_tools.available(force=True):
-        ui_info(f"VS Code: мост активен (127.0.0.1:{info.get('port')})")
-        return
-    if not settings.get("auto_start", True):
-        ui_info("VS Code: мост не активен — поднять: :vscode start")
-        return
-
-    status = vscode_tools.bootstrap(PROJECT_ROOT)
-    if vscode_tools.available(force=True):
-        ui_print(f"[green]✓[/green] VS Code: {status}")
-    else:
-        ui_print(f"[yellow]~[/yellow] VS Code: {status}")
-
-
-def cmd_vscode(arg: str = "") -> None:
-    """Статус моста к VS Code; `:vscode start` — запустить редактор и мост."""
-    settings = app_config.vscode_settings()
-    if not settings.get("enabled", True):
-        ui_info("Интеграция с VS Code выключена (vscode.enabled = false).")
-        return
-
-    arg = (arg or "").strip().lower()
-    if arg in ("start", "restart", "on"):
-        ui_info("VS Code: запускаю редактор с проектом…")
-        status = vscode_tools.bootstrap(PROJECT_ROOT, force=(arg == "restart"))
-        if vscode_tools.available(force=True):
-            ui_print(f"[green]✓[/green] VS Code: {status}")
-        else:
-            ui_print(f"[yellow]~[/yellow] VS Code: {status}")
-        return
-    if arg and arg not in ("status", "info"):
-        ui_error("Использование: :vscode  или  :vscode start")
-        return
-
-    info = vscode_tools.bridge_info(PROJECT_ROOT)
-    if not info:
-        ui_error("Мост к VS Code не найден — расширение не запущено.")
-        ui_info("Установите расширение из папки vscode-extension/ "
-                "(см. vscode-extension/README.md) и откройте проект в VS Code.")
-        ui_info("Либо просто введите :vscode start — агент запустит редактор сам.")
-        ui_info(f"Ожидается файл: {vscode_tools.bridge_file(PROJECT_ROOT)}")
-        return
-
-    if not vscode_tools.available(force=True):
-        ui_error("Файл моста есть, но VS Code не отвечает — похоже, редактор "
-                 "был закрыт аварийно.")
-        ui_info("Перезапустите мост: :vscode restart (агент сам откроет VS Code).")
-        ui_info("Либо перезапустите VS Code вручную: расширение пересоздаст "
-                f"{vscode_tools.bridge_file(PROJECT_ROOT).name}.")
-        return
-
-    ui_print(f"[green]✓[/green] мост активен: 127.0.0.1:{info.get('port')}")
-    ui_print(f"    проект:  {info.get('workspace')}", style="dim")
-    ui_info(f"авто-открытие правок: "
-            f"{'вкл' if settings.get('auto_open', True) else 'выкл'}")
+    ui_print(f"[bold]MCP-серверы ({len(mcp_manager.server_names())}):[/bold]")
+    for name in mcp_manager.server_names():
+        ui_print(f"  · {name}", style="cyan")
+    tools = mcp_manager.get_tools()
+    ui_print(f"Инструментов: {len(tools)}")
 
 
 def cmd_snapshots() -> None:
-    """Показывает список снапшотов (каталог — из agent.config.json)."""
-    backup = backup_dir(PROJECT_ROOT)
-    if not backup.is_dir():
-        ui_info(f"Снапшотов нет ({backup}).")
-        return
-    items = sorted(backup.iterdir(), key=lambda p: p.name, reverse=True)
+    items = list_snapshots()
     if not items:
-        ui_info("Снапшотов нет.")
+        ui_info(f"Снапшотов нет ({backup_dir(PROJECT_ROOT)}).")
         return
-    ui_print(f"[bold]Снапшоты[/bold] ({len(items)} шт.): {backup}")
+    ui_print(f"[bold]Снапшоты[/bold] ({len(items)}): {backup_dir(PROJECT_ROOT)}")
     for item in items[:20]:
-        kind = "dir" if item.is_dir() else "zip"
-        size = 0
-        if item.is_file():
-            size = item.stat().st_size
-        ui_print(f"  · {item.name}  [{kind}]"
-                 + (f"  {fmt_num(size)} байт" if size else ""),
+        files = ", ".join(item["files"][:3])
+        more = f" (+{len(item['files']) - 3})" if len(item["files"]) > 3 else ""
+        ui_print(f"  · {item['stamp']}  {human_size(item['size'])}  {files}{more}",
                  style="cyan")
-    if len(items) > 20:
-        ui_info(f"… и ещё {len(items) - 20}")
 
 
 def cmd_restore() -> None:
-    """Восстанавливает файлы из последнего снапшота-папки."""
-    backup = backup_dir(PROJECT_ROOT)
-    if not backup.is_dir():
+    items = list_snapshots()
+    if not items:
         ui_error("Снапшотов нет.")
         return
-    snapshots = sorted(
-        [p for p in backup.iterdir() if p.is_dir()],
-        key=lambda p: p.name, reverse=True,
-    )
-    if not snapshots:
-        ui_error("Снапшотов-папок нет (есть только zip-архивы). "
-                 "Восстановите вручную из .zip.")
-        return
-    latest = snapshots[0]
-    files = [f for f in latest.rglob("*") if f.is_file()]
-    if not files:
-        ui_error(f"Снапшот {latest.name} пуст.")
-        return
-
-    ui_print(f"[bold]Последний снапшот:[/bold] {latest.name}")
-    for f in files:
-        rel = f.relative_to(latest)
-        ui_print(f"  · {rel}", style="cyan")
-
-    try:
-        ans = input("Восстановить эти файлы? (y/n): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return
-    if ans != "y":
+    latest = items[0]
+    ui_print(f"[bold]Последний снапшот:[/bold] {latest['stamp']}")
+    for name in latest["files"][:20]:
+        ui_print(f"  · {name}", style="cyan")
+    if _ask("Восстановить эти файлы? (y/n): ") != "y":
         ui_info("Отменено.")
         return
-
-    restored = 0
-    for f in files:
-        rel = f.relative_to(latest)
-        target = PROJECT_ROOT / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(f, target)
-        restored += 1
-    ui_print(f"[green]Восстановлено файлов: {restored}[/green]")
+    ui_print(restore_snapshot(stamp=latest["stamp"]), style="green")
 
 
 def cmd_auto() -> None:
     global CONFIRM_MODE
     CONFIRM_MODE = not CONFIRM_MODE
-    state = "ВЫКЛ" if not CONFIRM_MODE else "ВКЛ"
-    ui_info(f"Подтверждения: {state}")
+    ui_info(f"Подтверждения: {'ВКЛ' if CONFIRM_MODE else 'ВЫКЛ'}")
 
 
 def cmd_plan(arg: str = "") -> bool:
-    """Показать/сменить режим планирования: :plan [on|approve|off|auto].
-
-    auto     — по умолчанию: агент сам решает и спрашивает, если задача крупная;
-    on       — только план: правки файлов запрещены, писать можно лишь PLAN.md;
-    approve  — план утверждён: автопилот, подтверждения выключаются;
-    off      — без планирования: задачи выполняются сразу;
-    auto     — вернуть решение агенту.
-
-    Возвращает True, если режим изменился (нужен новый системный промпт).
-    """
     global PLAN_MODE, CONFIRM_MODE, CONFIRM_BEFORE_PLAN
-    arg = (arg or "").strip().lower()
+    value = (arg or "").strip().lower()
 
-    if not arg or arg in ("status", "info"):
+    if not value or value in ("status", "info"):
         done, total = plan_progress()
-        progress = f", шагов выполнено {done} из {total}" if total else ""
-        ui_info(f"планирование: {PLAN_MODE}{progress}  ·  "
-                f"план: {PROJECT_ROOT / PLAN_FILE}  ·  "
-                f"подтверждения: {'вкл' if CONFIRM_MODE else 'выкл'}")
+        progress = f", шагов {done} из {total}" if total else ""
+        ui_info(f"планирование: {PLAN_MODE}{progress}  ·  подтверждения: "
+                f"{'вкл' if CONFIRM_MODE else 'выкл'}")
         ui_info("Переключение: :plan on | approve | off | auto")
         return False
 
-    if arg in ("on", "plan", "planning"):
+    if value in ("on", "plan", "planning"):
         PLAN_MODE = "planning"
-        ui_info(f"Планирование ВКЛ: правки файлов заблокированы, писать можно "
-                f"только {PLAN_FILE}. Утвердить план — :plan approve.")
+        ui_info(f"Планирование ВКЛ: правки заблокированы, писать можно только "
+                f"{PLAN_FILE}. Утвердить — :plan approve.")
         return True
 
-    if arg in ("approve", "ok", "go", "yes", "да", "run"):
-        done, total = plan_progress()
-        if not total:
-            ui_info(f"{PLAN_FILE} пока пуст или без чекбоксов — план будет "
-                    "выполняться по описанию из ответа.")
+    if value in ("approve", "ok", "go", "yes", "да", "run"):
         CONFIRM_BEFORE_PLAN = CONFIRM_MODE
         PLAN_MODE = "run"
         CONFIRM_MODE = False
-        ui_info(f"План утверждён: автопилот, подтверждения выключены "
-                f"({done}/{total} шагов). Завершить — :plan off.")
+        ui_info("План утверждён: автопилот, подтверждения выключены.")
         return True
 
-    if arg in ("off", "stop", "done", "exit", "auto", "default"):
+    if value in ("off", "stop", "done", "exit", "auto", "default"):
         was_run = PLAN_MODE == "run"
-        PLAN_MODE = "auto" if arg in ("auto", "default") else "off"
+        PLAN_MODE = "auto" if value in ("auto", "default") else "off"
         if was_run:
             CONFIRM_MODE = CONFIRM_BEFORE_PLAN
         ui_info(f"Планирование: {PLAN_MODE}, подтверждения: "
-                f"{'вкл' if CONFIRM_MODE else 'выкл'}.")
+                f"{'вкл' if CONFIRM_MODE else 'выкл'}")
         return True
 
-    ui_error("Использование: :plan  |  :plan on  |  :plan approve  |  "
-             ":plan off  |  :plan auto")
+    ui_error("Использование: :plan [on|approve|off|auto]")
     return False
 
 
 def cmd_doctor() -> None:
-    ui_print("[bold]Диагностика агента[/bold]\n")
-    ui_print(f"[cyan]AGENT_HOME:[/cyan]   {agent_home()}")
-    ui_print(f"[cyan]agent.py:[/cyan]     {Path(__file__).resolve()}")
-    ui_print(f"[cyan]PROJECT_ROOT:[/cyan] {PROJECT_ROOT}")
-    ui_print(f"[cyan]cwd:[/cyan]          {Path.cwd()}")
-    try:
-        ui_print(f"[cyan]стек:[/cyan]         {stack_summary(PROJECT_ROOT)}")
-    except Exception:
-        pass
-    print()
+    """Диагностика: зависимости, сертификаты, ключ, API, конфиги, навыки."""
+    import importlib.util
 
-    ui_print("[bold]Автолинт[/bold]")
-    if linter.lint_enabled():
-        for line in linter.describe_rules() or ["  (правил нет)"]:
-            ui_print(f"  {line}", style="dim")
-    else:
-        ui_print("  ~ выключен (секция lint в agent.config.json)", style="yellow")
-    print()
+    ui_print("[bold]Окружение[/bold]")
+    ui_print(f"  Python: {sys.version.split()[0]}  ({sys.executable})")
+    ui_print(f"  ОС: {platform.system()} {platform.release()}")
 
-    ui_print("[bold]Профиль (роль)[/bold]")
-    profile = app_config.active_profile()
-    requested = app_config.agent_profile()
-    if profile:
-        ui_print(f"  ✓ {profile['name']} — {profile['description']}")
-        ui_print(f"      навыки: {', '.join(profile['skills']) or '—'}", style="dim")
-    elif requested:
-        ui_print(f"  ✗ профиль «{requested}» не найден — работаю авто по стеку",
-                 style="yellow")
+    ui_print("[bold]Зависимости[/bold]")
+    for module, hint in (
+        ("httpx", "обязателен: pip install -r requirements.txt"),
+        ("rich", "цветной вывод и спиннер"),
+        ("prompt_toolkit", "удобный ввод и история команд"),
+        ("mcp", "MCP-серверы инструментов"),
+        ("pytest", "тесты"),
+    ):
+        found = importlib.util.find_spec(module) is not None
+        mark = "[green]✓[/green]" if found else "[yellow]~[/yellow]"
+        ui_print(f"  {mark} {module}" + ("" if found else f" — {hint}"))
+
+    ui_print("[bold]GigaChat API[/bold]")
+    ui_print(f"  base_url: {app_config.BASE_URL}")
+    ui_print(f"  модель:   {app_config.MODEL}")
+    ui_print(f"  scope:    {app_config.scope()}")
+
+    credentials = app_config.credentials()
+    if credentials:
+        source = ("переменная окружения" if os.environ.get("GIGACHAT_CREDENTIALS")
+                  or os.environ.get("GIGACHAT_API_KEY")
+                  else "agent.config.json")
+        masked = (credentials[:6] + "..." + credentials[-4:]
+                  if len(credentials) > 12 else "***")
+        ui_print(f"  [green]✓[/green] ключ авторизации задан ({source}, {masked})")
     else:
-        ui_print("  ~ не задан — навыки выбираются автоматически по стеку проекта",
-                 style="dim")
-    all_profiles = sorted(app_config.profiles())
-    if all_profiles:
-        ui_print(f"      доступны: {', '.join(all_profiles)}", style="dim")
-    print()
+        ui_print("  [red]✗ ключ авторизации не найден[/red] — задайте "
+                 "GIGACHAT_CREDENTIALS или api.credentials")
+
+    verify = resolve_verify(app_config.ca_bundle_file(),
+                            insecure=app_config.insecure_tls())
+    ui_print(f"  сертификаты: {describe_ca(verify)}")
+    if verify is False:
+        ui_print("  [red]проверка TLS отключена — небезопасно[/red]")
+    elif not (Path(__file__).parent / "certs" / "russian_trusted_ca_bundle.pem").is_file():
+        ui_print("  [yellow]~ нет certs/russian_trusted_ca_bundle.pem[/yellow] — "
+                 "TLS может не пройти (GigaChat использует сертификаты Минцифры)")
+
+    if credentials:
+        ui_print("  проверка соединения...")
+        try:
+            token = client_tokens_preview(verify)
+            ui_print(f"  [green]✓[/green] токен получен ({token} символов)")
+            try:
+                models = _get_client().models()
+                ui_print(f"  [green]✓[/green] модели доступны: {', '.join(models) or '—'}")
+                if models and app_config.MODEL not in models:
+                    ui_print(f"  [yellow]~[/yellow] модели {app_config.MODEL} нет в списке "
+                             "— проверьте api.model")
+            except GigaChatError as exc:
+                ui_print(f"  [yellow]~[/yellow] список моделей: {exc}")
+        except Exception as exc:
+            ui_print(f"  [red]✗[/red] {type(exc).__name__}: {exc}")
+
+    ui_print("[bold]Проект[/bold]")
+    ui_print(f"  корень: {PROJECT_ROOT}")
+    ui_print(f"  стек:   {stack_summary(PROJECT_ROOT)}")
+    ui_print(f"  папка агента: {agent_home}")
 
     ui_print("[bold]Конфиги[/bold]")
-    if app_config.LOADED_CONFIGS:
-        for conf in app_config.LOADED_CONFIGS:
-            ui_print(f"  ✓ {conf}")
-    else:
-        ui_print("  ~ файлов конфигурации нет, работают значения по умолчанию",
-                 style="yellow")
-    for line in settings_summary().splitlines():
-        ui_print(f"      {line}", style="dim")
-    print()
-
-    ui_print("[bold]Skills[/bold]")
-    candidates = skills_candidates(PROJECT_ROOT)
-    found_any = False
-    for path in candidates:
-        if path.is_dir():
-            skill_files = list(path.rglob("SKILL.md"))
-            if skill_files:
-                found_any = True
-                ui_print(f"  ✓ {path}  ({len(skill_files)} навыков)")
-                for sf in skill_files:
-                    ui_print(f"      · {sf.parent.name}", style="dim")
-            else:
-                ui_print(f"  ~ {path}  (папка есть, но SKILL.md не найдено)",
-                         style="yellow")
-        else:
-            ui_print(f"  ✗ {path}  (нет папки)", style="dim")
-    if not found_any:
-        ui_print("  → создайте skills/<name>/SKILL.md в проекте или рядом с агентом",
-                 style="yellow")
-    print()
-
-    ui_print("[bold]MCP[/bold]")
+    ui_print(f"  основной: {CONFIG_PATH}")
+    for loaded in app_config.LOADED_CONFIGS:
+        ui_print(f"  загружен: {loaded}")
     mcp_paths = mcp_config_paths(PROJECT_ROOT)
     if mcp_paths:
         for path in mcp_paths:
-            ui_print(f"  ✓ конфиг: {path}")
+            ui_print(f"  MCP: {path}")
     else:
-        raw_mcp = app_config.PATHS.get("mcp_config") or "mcp_config.json"
-        for name in (raw_mcp if isinstance(raw_mcp, list) else [raw_mcp]):
-            ui_print(f"  ✗ {name} (нет ни в проекте, ни в папке агента)", style="dim")
-        ui_print("  → создайте mcp_config.json в проекте или рядом с агентом",
-                 style="yellow")
+        ui_info("  MCP-конфигов нет (mcp_config.json)")
 
-    if mcp_manager and mcp_manager.get_tools():
-        servers: dict[str, list[str]] = {}
-        for tool_name, info in mcp_manager._tool_map.items():
-            srv = info["server"]
-            servers.setdefault(srv, []).append(tool_name)
-        for srv, tools in servers.items():
-            ui_print(f"  ✓ сервер {srv}: {len(tools)} инструментов")
-    elif mcp_paths:
-        ui_print("  ~ конфиг есть, но ни один сервер не подключён", style="yellow")
-    print()
-
-    ui_print("[bold]VS Code[/bold]")
-    vscode_cfg = app_config.vscode_settings()
-    if not vscode_cfg.get("enabled", True):
-        ui_print("  ~ интеграция выключена (vscode.enabled = false)", style="yellow")
+    tags = _skill_tags()
+    available = skills_overview(skills_candidates(PROJECT_ROOT))
+    loaded = project_skills_map()
+    ui_print(f"[bold]Навыки[/bold] (теги: {', '.join(sorted(tags)) or '—'})")
+    if available:
+        for name in sorted(available):
+            mark = "[green]✓[/green]" if name in loaded else "[dim]·[/dim]"
+            ui_print(f"  {mark} {name}")
     else:
-        vscode_bridge = vscode_tools.bridge_info(PROJECT_ROOT)
-        if vscode_bridge and vscode_tools.available(force=True):
-            ui_print(f"  ✓ мост активен: 127.0.0.1:{vscode_bridge.get('port')}")
-            ui_print(f"      проект: {vscode_bridge.get('workspace')}", style="dim")
-            ui_print(f"      авто-открытие правок: "
-                     f"{'вкл' if vscode_cfg.get('auto_open', True) else 'выкл'}",
-                     style="dim")
-        elif vscode_bridge:
-            ui_print("  ~ файл моста есть, но VS Code не отвечает "
-                     "(закрыт аварийно?)", style="yellow")
-            ui_print("      → перезапустите VS Code", style="yellow")
-        else:
-            ui_print("  ✗ мост не найден (расширение vscode-extension/)", style="dim")
-            ui_print(f"      ожидается {vscode_tools.bridge_file(PROJECT_ROOT)}",
-                     style="dim")
-            ui_print("      → установите расширение: vscode-extension/README.md",
-                     style="yellow")
-            if vscode_cfg.get("auto_start", True):
-                ui_print("      → автозапуск включён (vscode.auto_start): в "
-                         "интерактивном режиме агент откроет VS Code сам",
-                         style="dim")
-            else:
-                ui_print("      → автозапуск выключен: введите :vscode start",
-                         style="dim")
-    print()
+        ui_info(f"  папка skills/ пуста ({skills_candidates(PROJECT_ROOT)[0]})")
 
-    ui_print("[bold]Снапшоты[/bold]")
-    if HAS_SNAPSHOT:
-        backup = backup_dir(PROJECT_ROOT)
-        if backup.is_dir():
-            n = len(list(backup.iterdir()))
-            ui_print(f"  ✓ модуль подключён, снапшотов: {n}  ({backup})")
-        else:
-            ui_print(f"  ~ модуль подключён, снапшотов пока нет  ({backup})")
+    if PLUGINS and (PLUGINS.loaded or PLUGINS.errors):
+        ui_print(f"[bold]Плагины[/bold]: {PLUGINS.summary()}")
+
+    ui_print("[bold]Линт[/bold]")
+    rules = linter.describe_rules()
+    if linter.lint_enabled():
+        for rule in rules:
+            ui_print(f"  · {rule.strip()}", style="dim")
     else:
-        ui_print("  ✗ tools/snapshot.py не найден", style="red")
-    cache_info = cache_overview(PROJECT_ROOT)
-    ui_print(f"  кэш: {cache_info['total_items']} файлов, "
-             f"{human_size(cache_info['total_bytes'])}  ({cache_info['dir']})")
-    ui_print("  очистка: :cache, :cache clear или флаг --clear-cache", style="dim")
-    print()
+        ui_info("  выключен или правила не заданы")
 
-    ui_print("[bold]Плагины[/bold]")
-    dirs = plugins_candidates(PROJECT_ROOT)
-    if dirs:
-        for path in dirs:
-            ui_print(f"  ✓ папка: {path}")
-    else:
-        ui_print("  ~ папок plugins/ нет (ключ paths.plugins_dirs)", style="dim")
-    if PLUGINS and PLUGINS.loaded:
-        ui_print(f"  ✓ подключено плагинов: {len(PLUGINS.loaded)} — "
-                 f"{', '.join(PLUGINS.loaded)}")
-        ui_print(f"  инструментов от плагинов: {len(PLUGINS.handlers)}")
-    elif dirs:
-        ui_print("  ~ плагинов не найдено (файлы *.py с функцией register(api))",
-                 style="dim")
-    for error in (PLUGINS.errors if PLUGINS else []):
-        ui_print(f"  ✗ {error}", style="red")
-    print()
 
-    ui_print("[bold]Утилиты[/bold]")
-    for name in ("git", "npx", "node", "uvx", "php", "python", "python3", "py",
-                 "javac", "kotlinc", "swiftc"):
-        found = shutil.which(name)
-        mark = "✓" if found else "✗"
-        color = "green" if found else "dim"
-        ui_print(f"  [{color}]{mark}[/{color}] {name}" +
-                 (f"  {found}" if found else ""))
-    ui_print(f"  интерпретатор агента: {app_config.python_exe()}")
-    print()
-
-    ui_print("[bold]Пакеты Python[/bold]")
-    import importlib.util
-
-    # pytest — не рантайм-зависимость, а инструмент разработки (requirements-dev.txt).
-    for module, required, hint in (
-        ("openai", True, "pip install -r requirements.txt"),
-        ("mcp", True, "pip install -r requirements.txt"),
-        ("rich", False, ""),
-        ("prompt_toolkit", False, ""),
-        ("pytest", False, "pip install -r requirements-dev.txt"),
-    ):
-        found = importlib.util.find_spec(module) is not None
-        if found:
-            ui_print(f"  [green]✓[/green] {module}")
-        elif required:
-            ui_print(f"  [red]✗ {module} — обязателен. "
-                     f"Установите: {hint}[/red]")
-        elif hint:
-            ui_print(f"  [yellow]~[/yellow] {module} — не установлен "
-                     f"(нужен для тестов: {hint})")
-        else:
-            ui_print(f"  [yellow]~[/yellow] {module} — не установлен "
-                     "(необязателен, будет упрощённый режим)")
-    ui_print("  установка в текущий интерпретатор: "
-             f"{app_config.python_command('-m', 'pip', 'install', '-r', 'requirements-dev.txt')}",
-             style="dim")
-    print()
-
-    ui_print("[bold]API-ключ[/bold]")
-    env_name = app_config.API.get("api_key_env") or "DEEPSEEK_API_KEY"
-    if app_config.API_KEY:
-        if os.environ.get(env_name):
-            source = "из переменной окружения"
-        elif app_config.env_value(env_name):
-            source = "из реестра Windows (переменная окружения)"
-        else:
-            source = "из .agent.config.json"
-        ui_print(f"  [green]✓[/green] задан ({source}, {env_name})")
-    else:
-        ui_print("  [red]✗ не найден[/red] — задайте DEEPSEEK_API_KEY "
-                 "или api.api_key в .agent.config.json")
-    ui_print(f"  модель: {app_config.MODEL}   base_url: {app_config.BASE_URL}")
+def client_tokens_preview(verify) -> int:
+    """Получает токен (без клиента агента) — для проверки соединения."""
+    from gigachat_client import TokenManager
+    manager = TokenManager(
+        app_config.credentials(),
+        scope=app_config.scope(),
+        auth_url=app_config.section("api").get("auth_url")
+        or "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+        verify=verify,
+        timeout=app_config.auth_timeout(),
+    )
+    return len(manager.get())
 
 
 def cmd_config() -> None:
-    """Показывает путь к конфигу и текущие значения."""
+    exists = CONFIG_PATH.is_file()
     ui_print(f"[bold]Файл настроек:[/bold] {CONFIG_PATH}"
-             + ("" if CONFIG_PATH.is_file() else "  (не найден — используются дефолты)"))
-    ui_print(settings_summary())
-    ui_info("Правьте agent.config.json и перезапускайте агента — код менять не нужно.")
+             + ("" if exists else "  (не найден — используются значения по умолчанию)"))
+    for line in settings_summary().splitlines():
+        ui_print(f"  {line}")
+    ui_info("Правьте agent.config.json и перезапускайте агента.")
 
 
 async def handle_command(cmd: str, messages: list) -> bool:
-    c = cmd.strip().lower()
-    if c == ":help":
+    command = cmd.strip().lower()
+    argument = cmd.strip().split(None, 1)[1] if len(cmd.strip().split(None, 1)) > 1 else ""
+
+    if command == ":help":
         cmd_help()
-    elif c == ":clear":
-        messages.clear()
-        ui_info("История очищена.")
+    elif command == ":clear":
         global CONTEXT_SIZE
+        messages[:] = [messages[0]] if messages else []
         CONTEXT_SIZE = 0
-    elif c == ":tokens":
+        ui_info("История очищена (системный промпт сохранён).")
+    elif command == ":tokens":
         cmd_tokens()
-    elif c == ":context":
+    elif command == ":context":
         cmd_context()
-    elif c == ":tools":
+    elif command == ":tools":
         cmd_tools()
-    elif c == ":lint":
-        cmd_lint()
-    elif c.startswith(":lint "):
-        cmd_lint(c.split(None, 1)[1])
-    elif c == ":skills":
+    elif command == ":lint":
+        cmd_lint(argument)
+    elif command == ":skills":
         cmd_skills()
-    elif c == ":profile":
-        cmd_profile()
-    elif c.startswith(":profile "):
-        if cmd_profile(c.split(None, 1)[1]):
+    elif command == ":profile":
+        if cmd_profile(argument):
             _refresh_system_prompt(messages)
-    elif c == ":profiles":
+    elif command == ":profiles":
         cmd_profiles()
-    elif c == ":think":
-        if cmd_think():
-            _refresh_system_prompt(messages)
-    elif c.startswith(":think "):
-        if cmd_think(c.split(None, 1)[1]):
-            _refresh_system_prompt(messages)
-    elif c == ":stream":
-        cmd_stream()
-    elif c.startswith(":stream "):
-        cmd_stream(c.split(None, 1)[1])
-    elif c == ":mcp":
+    elif command == ":model":
+        cmd_model(argument)
+    elif command == ":stream":
+        cmd_stream(argument)
+    elif command == ":mcp":
         cmd_mcp()
-    elif c == ":vscode":
-        cmd_vscode()
-    elif c.startswith(":vscode "):
-        cmd_vscode(c.split(None, 1)[1])
-    elif c == ":snapshots":
+    elif command == ":snapshots":
         cmd_snapshots()
-    elif c == ":restore":
+    elif command == ":restore":
         cmd_restore()
-    elif c == ":auto":
+    elif command == ":auto":
         cmd_auto()
-    elif c == ":plan":
-        if cmd_plan():
+    elif command == ":plan":
+        if cmd_plan(argument):
             _refresh_system_prompt(messages)
-    elif c.startswith(":plan "):
-        if cmd_plan(c.split(None, 1)[1]):
-            _refresh_system_prompt(messages)
-    elif c == ":project":
+    elif command == ":project":
         ui_info(f"Проект: {PROJECT_ROOT}")
-    elif c == ":cache":
-        cmd_cache()
-    elif c.startswith(":cache "):
-        # :cache clear — очистить без вопросов
-        arg = c.split(None, 1)[1].strip()
-        if arg in ("clear", "clean", "y", "yes"):
+    elif command == ":cache":
+        if argument.strip() in ("clear", "clean", "y", "yes"):
             cmd_cache(force=True)
         else:
-            ui_error("Использование: :cache  или  :cache clear")
-    elif c == ":log":
+            cmd_cache()
+    elif command == ":log":
         cmd_log()
-    elif c == ":doctor":
+    elif command == ":doctor":
         cmd_doctor()
-    elif c == ":config":
+    elif command == ":config":
         cmd_config()
     else:
         return False
@@ -2269,15 +1615,13 @@ async def repl(system_prompt: str) -> None:
             history_file = cache_dir(PROJECT_ROOT) / "history.txt"
             history_file.parent.mkdir(parents=True, exist_ok=True)
             session = PromptSession(history=FileHistory(str(history_file)))
-        except Exception as e:
-            # Нет настоящей консоли (пайп, CI, удалённый терминал) —
-            # продолжаем с простым input().
-            ui_info(f"prompt_toolkit недоступен ({type(e).__name__}), "
-                    f"использую обычный ввод")
+        except Exception as exc:
+            ui_info(f"prompt_toolkit недоступен ({type(exc).__name__}), "
+                    "использую обычный ввод")
             session = None
 
-    ui_print("[bold cyan]DeepSeek Agent[/bold cyan] — интерактивный режим")
-    ui_info("Введите задачу или :help для списка команд. Выход — :exit или Ctrl+D.")
+    ui_print(f"[bold cyan]{AGENT_NAME}[/bold cyan] — интерактивный режим")
+    ui_info("Введите задачу или :help. Выход — :exit или Ctrl+D.")
     if LOG_PATH:
         ui_info(f"лог сессии: {LOG_PATH}")
     print()
@@ -2291,8 +1635,7 @@ async def repl(system_prompt: str) -> None:
             if session:
                 with patch_stdout():
                     user_input = await session.prompt_async(
-                        ANSI("\x1b[1;36m>>> \x1b[0m")
-                    )
+                        ANSI("\x1b[1;36m>>> \x1b[0m"))
             else:
                 user_input = input(">>> ")
         except (EOFError, KeyboardInterrupt):
@@ -2324,155 +1667,171 @@ async def repl(system_prompt: str) -> None:
 
 # ---------- Точка входа ----------
 
+def _client_instance() -> GigaChatClient | None:
+    """Уже созданный клиент (без создания нового) — для :model и :doctor."""
+    return client
+
+
+def _get_client() -> GigaChatClient:
+    """Ленивое создание клиента GigaChat."""
+    global client
+    if client is None:
+        if not app_config.credentials():
+            ui_error("Ключ авторизации GigaChat не найден.")
+            _print_key_hint()
+            sys.exit(1)
+        verify = resolve_verify(app_config.ca_bundle_file(),
+                                insecure=app_config.insecure_tls())
+        from gigachat_client import TokenManager
+        tokens = TokenManager(
+            app_config.credentials(),
+            scope=app_config.scope(),
+            auth_url=app_config.section("api").get("auth_url")
+            or "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+            verify=verify,
+            timeout=app_config.auth_timeout(),
+        )
+        client = GigaChatClient(
+            tokens,
+            base_url=app_config.BASE_URL,
+            verify=verify,
+            timeout=app_config.request_timeout(),
+            model=app_config.MODEL,
+        )
+    return client
+
+
+def _print_key_hint() -> None:
+    if os.name == "nt":
+        print('  Windows (cmd):        setx GIGACHAT_CREDENTIALS "<ключ авторизации>"')
+        print('  Windows (PowerShell): $env:GIGACHAT_CREDENTIALS = "<ключ авторизации>"')
+        print("  После setx переменная видна новым терминалам; агент также "
+              "читает её из реестра Windows.")
+    else:
+        print('  Linux/macOS: export GIGACHAT_CREDENTIALS="<ключ авторизации>"')
+    print("  Либо укажите ключ в api.credentials файла agent.config.json.")
+
+
 async def main_async(args) -> None:
-    global PROJECT_ROOT, CONFIRM_MODE, mcp_manager, ASK_CACHE_ON_START
+    global PROJECT_ROOT, CONFIRM_MODE, mcp_manager, ASK_CACHE_ON_START, SESSION_ID
 
     if args.list_profiles:
         PROJECT_ROOT = config_setup(args.project_root)
         cmd_profiles()
         return
 
-    # Диагностика работает без API-ключа: удобно проверить установку сразу
-    # после клонирования, до настройки ключа.
+    PROJECT_ROOT = config_setup(args.project_root)
+
+    # Настройка инструментов и путей
+    import tools
+    tools.configure(PROJECT_ROOT)
+    snapshot_set_root(PROJECT_ROOT, backup_dir(PROJECT_ROOT))
+    digest_tools.configure(config_output_settings())
+    digest_tools.set_output_dir(cache_dir(PROJECT_ROOT) / "output")
+    linter.configure(config_lint_settings())
+
+    if args.profile:
+        app_config.set_profile(args.profile)
+
+    # Диагностика работает без ключа: удобно проверить установку сразу.
     if args.doctor:
-        PROJECT_ROOT = config_setup(args.project_root)
-        if args.profile:
-            app_config.set_profile(args.profile)
         _open_session_log()
         _load_plugins()
         if args.clear_cache:
-            ui_print(clear_cache(PROJECT_ROOT), style="green")
+            ui_print(clear_cache(cache_dir(PROJECT_ROOT)), style="green")
         cmd_doctor()
         return
 
-    # Определяем корень проекта и перечитываем конфиги: -p > DEEPSEEK_PROJECT_ROOT
-    # > конфиг в проекте > agent.config.json > cwd (папка запуска).
-    PROJECT_ROOT = config_setup(args.project_root)
     if not PROJECT_ROOT.is_dir():
         ui_error(f"Папка не найдена: {PROJECT_ROOT}")
         sys.exit(1)
 
-    # Ключ проверяем после config_setup(): проектный .agent.config.json тоже
-    # может его задавать. Значение читаем из config, а не из импортированной копии.
-    if not app_config.API_KEY:
-        env_name = app_config.API.get("api_key_env") or "DEEPSEEK_API_KEY"
-        ui_error(f"API-ключ не найден (ни ${env_name}, ни api.api_key в конфиге).")
-        if os.name == "nt":
-            print(f'  Windows (cmd):        setx {env_name} "sk-..."')
-            print(f'  Windows (PowerShell): $env:{env_name} = "sk-..."')
-            print('  После setx переменная видна только НОВЫМ терминалам; '
-                  'агент дополнительно читает её из реестра Windows.')
-        else:
-            print(f'  Linux/macOS:          export {env_name}="sk-..."')
-            print(f'                        (постоянно: добавьте строку '
-                  f'в ~/.bashrc или ~/.zshrc и выполните `source ~/.bashrc`)')
-        print(f'  Либо укажите ключ в api.api_key файла .agent.config.json.')
+    if args.profile and not app_config.active_profile():
+        ui_error(f"Неизвестный профиль: {args.profile} (доступны: "
+                 f"{', '.join(app_config.profile_names()) or 'нет'})")
         sys.exit(1)
-
-    _get_client()  # создаём клиента сразу, чтобы ошибки в конфиге были видны на старте
-
-    # Профиль из командной строки перекрывает agent.profile на время сессии.
-    if args.profile:
-        app_config.set_profile(args.profile)
-        if not app_config.active_profile():
-            ui_error(f"Неизвестный профиль: {args.profile} "
-                     f"(доступны: {', '.join(app_config.profile_names()) or 'нет'})")
-            sys.exit(1)
-
-    if HAS_SNAPSHOT:
-        snapshot.set_project_root(PROJECT_ROOT)
 
     if args.no_confirm or args.yes:
         CONFIRM_MODE = False
-
     if args.no_cache_ask:
         ASK_CACHE_ON_START = False
+    if args.model:
+        # set_model сам разворачивает короткое имя и пересчитывает лимит контекста.
+        app_config.set_model(args.model)
+        if client is not None:
+            client.model = app_config.MODEL
 
     _open_session_log()
-
-    # Плагины: дополнительные инструменты из plugins/ (до сборки промпта и
-    # списка инструментов — иначе модель их не увидит).
     _load_plugins()
 
     if args.clear_cache:
-        ui_print(clear_cache(PROJECT_ROOT), style="green")
-        log_line("cache", "cleared by --clear-cache")
+        ui_print(clear_cache(cache_dir(PROJECT_ROOT)), style="green")
 
-    ui_print(f"[bold]DeepSeek Agent[/bold]  ·  проект: [cyan]{PROJECT_ROOT}[/cyan]")
+    SESSION_ID = f"gigachat-agent-{uuid_stamp()}"
+
+    # Ключ проверяем после config_setup(): проектный конфиг тоже может его задать.
+    if not app_config.credentials():
+        ui_error("Ключ авторизации GigaChat не найден (ни GIGACHAT_CREDENTIALS, "
+                 "ни api.credentials в конфиге).")
+        _print_key_hint()
+        sys.exit(1)
+
+    ui_print(f"[bold]{AGENT_NAME}[/bold]  ·  проект: [cyan]{PROJECT_ROOT}[/cyan]")
     ui_print(f"                ·  модель: [cyan]{app_config.MODEL}[/cyan]  "
-             f"·  подтверждения: [cyan]{'выкл' if not CONFIRM_MODE else 'вкл'}[/cyan]")
+             f"·  подтверждения: {'выкл' if not CONFIRM_MODE else 'вкл'}")
+    ui_info(f"API: {app_config.BASE_URL}  ·  scope: {app_config.scope()}")
     if PLAN_MODE != "auto":
         ui_info(f"планирование: {PLAN_MODE} ({PLAN_FILE})")
-    ui_info(f"агент: {agent_home()}")
-    try:
-        ui_info(f"стек проекта: {stack_summary(PROJECT_ROOT)}  ·  "
-                f"автолинт: {'вкл' if linter.lint_enabled() else 'выкл'}")
-    except Exception:
-        pass
+    ui_info(f"агент: {agent_home}")
+    ui_info(f"стек проекта: {stack_summary(PROJECT_ROOT)}  ·  "
+            f"автолинт: {'вкл' if linter.lint_enabled() else 'выкл'}")
     profile = app_config.active_profile()
     if profile:
         ui_info(f"профиль: {profile['name']} — {profile['description']}")
     else:
-        requested = app_config.agent_profile()
-        if requested:
-            ui_info(f"профиль «{requested}» не найден — работаю авто по стеку")
-        else:
-            ui_info("профиль: авто (навыки по стеку проекта) "
-                    "· сменить: --profile <имя> или :profile <имя>")
-    ui_info(f"thinking mode: {config_thinking_summary()}  ·  "
-            f"max_tokens: {config_max_output_tokens() or 'по умолчанию API'}  "
-            "· сменить: :think")
+        ui_info("профиль: авто (навыки по стеку проекта) "
+                "· сменить: --profile <имя> или :profile <имя>")
+    ui_info(f"стриминг: {config_stream_summary()}  ·  "
+            f"max_tokens: {config_max_output_tokens() or 'по умолчанию API'}  ·  "
+            f"контекст: {fmt_num(app_config.CONTEXT_LIMIT)} токенов  "
+            "· сменить: :stream, :model")
     try:
         skill_names = list(project_skills_map())
     except Exception:
         skill_names = []
-    ui_info(f"навыки ({len(skill_names)}): "
-            f"{', '.join(skill_names) if skill_names else '—'}")
-    log_line("profile", app_config.agent_profile() or "auto")
-    for conf in app_config.LOADED_CONFIGS:
-        ui_info(f"конфиг: {conf}")
+    ui_info(f"навыки ({len(skill_names)}): {', '.join(skill_names) if skill_names else '—'}")
+    for loaded in app_config.LOADED_CONFIGS:
+        ui_info(f"конфиг: {loaded}")
     if PLUGINS and (PLUGINS.loaded or PLUGINS.errors):
         ui_info(f"плагины: {PLUGINS.summary()}")
-    if HAS_SNAPSHOT:
-        ui_info(f"автоснапшоты: включены ({backup_dir(PROJECT_ROOT)})")
-    else:
-        ui_print("[yellow]автоснапшоты: выключены — tools/snapshot.py не найден[/yellow]")
+    ui_info(f"автоснапшоты: включены ({backup_dir(PROJECT_ROOT)})")
 
-    # MCP-конфиги ищутся автоматически: сначала в проекте, затем в папке агента.
+    # MCP-серверы
     mcp_paths = mcp_config_paths(PROJECT_ROOT)
     if mcp_paths:
-        servers_by_name = {}
+        servers = {}
         for path in mcp_paths:
             try:
-                for srv in await load_mcp_servers(
+                for server in await load_mcp_servers(
                     str(path), variables=config_variables(PROJECT_ROOT)
                 ):
-                    # Серверы из проектного конфига приоритетнее агентских.
-                    servers_by_name.setdefault(srv.name, srv)
-            except Exception as e:
-                ui_error(f"MCP: {path}: {type(e).__name__}: {e}")
-
-        if servers_by_name:
+                    servers.setdefault(server.name, server)
+            except Exception as exc:
+                ui_error(f"MCP: {path}: {type(exc).__name__}: {exc}")
+        if servers:
             mcp_manager = MCPManager()
-            # Корни отдаём клиентом (roots/list), а не аргументами сервера:
-            # иначе сервер пишет в stderr «Client does not support MCP Roots».
-            await mcp_manager.connect(
-                list(servers_by_name.values()), roots=mcp_roots(PROJECT_ROOT)
-            )
+            await mcp_manager.connect(list(servers.values()),
+                                      roots=mcp_roots(PROJECT_ROOT))
+            for error in mcp_manager.errors():
+                ui_error(f"MCP: {error}")
             ui_info(f"MCP: {len(mcp_manager.get_tools())} инструментов "
-                    f"из {len(servers_by_name)} серверов "
-                    f"({', '.join(str(p) for p in mcp_paths)})")
-
-    # Мост к VS Code: в интерактивном режиме агент сам поднимает редактор,
-    # если моста нет (vscode.auto_start). Для разовых задач (-t) не вмешиваемся.
-    if not args.task:
-        _start_vscode_bridge()
+                    f"из {len(servers)} серверов")
 
     print()
 
     try:
+        system_prompt = build_system_prompt()
         if args.task:
-            system_prompt = build_system_prompt()
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": args.task},
@@ -2483,48 +1842,55 @@ async def main_async(args) -> None:
                 print()
                 cmd_tokens()
         else:
-            system_prompt = build_system_prompt()
             await repl(system_prompt)
     finally:
         if mcp_manager:
             await mcp_manager.close()
 
 
+def uuid_stamp() -> str:
+    from uuid import uuid4
+    return str(uuid4())[:8]
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="DeepSeek CLI Agent — помощник по коду в вашем проекте."
-    )
+        description=f"{AGENT_NAME} — помощник по коду на GigaChat API.")
     parser.add_argument("-p", "--project-root", default=None,
-                        help="Корень проекта. По умолчанию — папка запуска (cwd), "
-                             "если не задан в agent.config.json.")
+                        help="Корень проекта. По умолчанию — папка запуска.")
     parser.add_argument("--profile", default=None, metavar="ИМЯ",
-                        help="Профиль (роль) агента: php, python, frontend или "
-                             "свой из секции profiles. Внутри сессии — :profile.")
+                        help="Профиль (роль): python, php, frontend или свой "
+                             "из секции profiles.")
+    parser.add_argument("--model", default=None, metavar="МОДЕЛЬ",
+                        help="Модель GigaChat на эту сессию: pro (по умолчанию), "
+                             "ultra, fast, max, lite или полное имя "
+                             "GigaChat-3-Pro.")
     parser.add_argument("--list-profiles", action="store_true",
-                        help="Показать доступные профили и выйти (API-ключ не нужен).")
-    parser.add_argument("-t", "--task",
-                        help="Разовая задача. Без неё — интерактивный REPL.")
+                        help="Показать профили и выйти (ключ не нужен).")
+    parser.add_argument("-t", "--task", help="Разовая задача. Без неё — REPL.")
     parser.add_argument("--no-confirm", action="store_true",
                         help="Отключить подтверждения.")
     parser.add_argument("-y", "--yes", action="store_true",
-                        help="Алиас --no-confirm (для CI/автоматизации).")
+                        help="Алиас --no-confirm (CI/автоматизация).")
     parser.add_argument("--show-tokens", action="store_true",
-                        help="Показать статистику токенов после разовой задачи.")
+                        help="Статистика токенов после разовой задачи.")
     parser.add_argument("--doctor", action="store_true",
-                        help="Показать диагностику (пути, конфиги, навыки, MCP, "
-                             "наличие утилит) и выйти. API-ключ не нужен.")
+                        help="Диагностика (зависимости, сертификаты, ключ, API) и выход.")
     parser.add_argument("--clear-cache", action="store_true",
-                        help="Очистить кэш проекта (.agent-cache: снапшоты, логи, "
-                             "история ввода) перед запуском, без вопросов.")
+                        help="Очистить кэш проекта перед запуском.")
     parser.add_argument("--no-cache-ask", action="store_true",
-                        help="Не спрашивать при старте про очистку кэша.")
+                        help="Не спрашивать про очистку кэша.")
+    parser.add_argument("--version", action="version",
+                        version=f"{AGENT_NAME} {AGENT_VERSION}")
     args = parser.parse_args()
 
     try:
         asyncio.run(main_async(args))
     except KeyboardInterrupt:
         print()
-        ui_info("Прервано.")
+    except AuthError as exc:
+        ui_error(str(exc))
+        sys.exit(1)
 
 
 if __name__ == "__main__":

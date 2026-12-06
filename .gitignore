@@ -5,11 +5,12 @@ __pycache__/
 # Environment
 .env
 
-# Test directories
-tests/
+# Кэш агента (снапшоты, логи, вывод инструментов, история ввода)
+.agent-cache/
 
 # Build/deployment
 dist/
 build/
 venv/
+.venv/
 env/

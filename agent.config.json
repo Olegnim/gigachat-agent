@@ -1,30 +1,48 @@
 {
-  "_readme": "Настройки агента. Пути задавать не обязательно: корень проекта = папка запуска (cwd), папка агента определяется автоматически из расположения agent.py. project_root здесь нужен только если агент запускается не из папки проекта. Переопределение: флаг -p, затем GIGACHAT_PROJECT_ROOT. Подстановки: ${env:VAR}, ${agent_home}, ${project_root}.",
+  "_readme": "Настройки агента. Корень проекта = папка запуска (cwd), если не задан paths.project_root или флаг -p. Ключ авторизации GigaChat берётся из GIGACHAT_CREDENTIALS (или GIGACHAT_API_KEY) либо из api.credentials. Подстановки: ${env:VAR}, ${agent_home}, ${project_root}.",
   "api": {
-    "api_key_env": "GIGACHAT_API_KEY",
-    "api_key": "",
-    "base_url": "https://gigachat.dev/api/v1",
-    "model": "GigaChat",
+    "_credentials_help": "credentials — ключ авторизации (Authorization key) из личного кабинета GigaChat: по нему агент получает access token. Переменные окружения приоритетнее: GIGACHAT_CREDENTIALS / GIGACHAT_API_KEY.",
+    "credentials": "",
+    "_scope_help": "scope тарифа: GIGACHAT_API_PERS (физлицо), GIGACHAT_API_B2B (ИП/юрлицо, пакет), GIGACHAT_API_CORP (корпоративный).",
+    "scope": "GIGACHAT_API_PERS",
+    "_auth_url_help": "OAuth-эндпоинт, выдающий access token (живёт 30 минут; агент обновляет его автоматически).",
+    "auth_url": "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+    "_base_url_help": "Адрес GigaChat API. По умолчанию https://api.giga.chat/v1.",
+    "base_url": "https://api.giga.chat/v1",
+    "_model_help": "Модель генерации. По умолчанию GigaChat-3-Pro — лучший баланс качества, скорости и расхода токенов. Короткие имена в CLI: --model pro|ultra|fast|max|lite, внутри сессии :model <имя>. Список: GigaChat-3-Pro (241K контекст), GigaChat-3-Ultra (~481K, флагман), GigaChat-3-Lightning (~482K, быстрая), GigaChat-2-Max, GigaChat-2-Pro, GigaChat-2.",
+    "model": "GigaChat-3-Pro",
+    "models": [
+      "GigaChat-3-Pro",
+      "GigaChat-3-Ultra",
+      "GigaChat-3-Lightning",
+      "GigaChat-2-Max",
+      "GigaChat-2-Pro",
+      "GigaChat-2"
+    ],
+    "_temperature_help": "Температура выборки. Значение по умолчанию у GigaChat сбалансированное; 0.2 — для кода. Для строгой повторяемости нужна температура < 0.001.",
     "temperature": 0.2,
-    "_thinking_help": "thinking — режим рассуждений (true/false). reasoning_effort — усилие: low / high / max (none выключает рассуждения; алиазы API minimal→low, medium/xhigh→high, ultra→max). Переключается на лету командой :think. В thinking mode temperature не действует, top_p работает в диапазоне 0.95–1.0.",
-    "thinking": true,
-    "reasoning_effort": "high",
-    "_max_tokens_help": "Лимит токенов ответа. 0 = значение по умолчанию API (8K без thinking, 64K с thinking, 128K при effort=max). Максимум 393216 (384K).",
+    "_max_tokens_help": "Лимит токенов ответа. 0 = значение по умолчанию API.",
     "max_tokens": 0,
-    "_top_p_help": "Nucleus sampling, 0 = не передавать.",
+    "_top_p_help": "Nucleus sampling, 0..1. 0 = не передавать (API использует значение модели). Не задавайте вместе с temperature, если нужен предсказуемый ответ.",
     "top_p": 0,
-    "_stream_help": "Стриминг (stream=true): ответ печатается по мере генерации, первые токены видны сразу, но без спиннера и без markdown-форматирования (может выглядеть сырым). false (по умолчанию) — ждать ответ целиком: анимация «GigaChat думает» и форматированный вывод. Переключается на лету командой :stream on|off.",
+    "_repetition_penalty_help": "Штраф за повторы: 1.0 — нейтрально, > 1 — модель старается не повторяться. null = не передавать.",
+    "repetition_penalty": 1,
+    "_stream_help": "Стриминг (stream=true): ответ печатается по мере генерации. Переключается командой :stream on|off.",
     "stream": false,
-    "_context_limit_help": "Лимит контекста для полосы заполнения: число или строка с суффиксом k/M (65536, \"128k\", \"1M\"). 0 = показывать только количество токенов.",
-    "context_limit": "1M"
+    "_context_limit_help": "Лимит контекста для полосы заполнения. \"auto\" (по умолчанию) — брать лимит модели: у GigaChat-3-Pro он вдвое меньше (241 674), чем у остальных (~481–486 тыс.). Число или строка с k/M задаёт значение принудительно; 0 — показывать только количество токенов.",
+    "context_limit": "auto",
+    "_ca_bundle_help": "Путь к корневому сертификату Минцифры (НУЦ). GigaChat использует сертификаты НУЦ, без них TLS-проверка падает. По умолчанию берётся certs/russian_trusted_ca_bundle.pem рядом с agent.py.",
+    "ca_bundle_file": "",
+    "_insecure_tls_help": "Отключить проверку TLS. Только для отладки сети — небезопасно.",
+    "insecure_tls": false,
+    "timeout": 120,
+    "auth_timeout": 30
   },
   "vision": {
-    "_readme": "Передача изображений модели (https://developers.sber.ru/docs/ru/gigachat/api/vision): инструмент read_image отправляет картинку как image_url (base64 data URL). Поддерживаются JPEG, PNG, GIF, WebP; формат определяется по содержимому файла.",
+    "_readme": "Передача изображений: инструмент read_image загружает файл в хранилище GigaChat (POST /files) и прикладывает его к сообщению через attachments.",
     "enabled": true,
-    "_max_bytes_help": "Лимит размера файла в байтах (inline base64 в API ограничен 32 МиБ на изображение и 48 МиБ на запрос).",
-    "max_bytes": 8388608,
-    "_detail_help": "low = уменьшение до 512x512 (быстрее и дешевле), high/original/auto = оригинал.",
-    "detail": "auto"
+    "_max_bytes_help": "Лимит размера файла в байтах (API: до 10 изображений на запрос).",
+    "max_bytes": 8388608
   },
   "paths": {
     "project_root": "",
@@ -34,16 +52,17 @@
       ".mcp.json"
     ],
     "backup_dir": ".agent-cache/backups",
-    "_plugins_dirs_help": "Папки плагинов: .py-файлы с функцией register(api) добавляют агенту свои инструменты (см. plugins_loader.py и docs/development.md). Относительный путь ищется в проекте, затем в папке агента. Пустой список — плагины выключены. Плагин выполняется в процессе агента: подключайте только доверенные папки.",
+    "_plugins_dirs_help": "Папки плагинов: .py-файлы с функцией register(api) добавляют агенту свои инструменты (см. plugins_loader.py). Относительный путь ищется в проекте, затем в папке агента. Пустой список — плагины выключены.",
     "plugins_dirs": [
       "plugins"
     ]
   },
   "snapshots": {
+    "_readme": "Автоснапшоты файлов перед правкой: откат командой :restore.",
     "max_backups": 50
   },
   "mcp": {
-    "_readme": "Папки, которые агент объявляет MCP-серверам как разрешённые (roots/list). Пусто = только корень проекта. Папки, переданные серверу аргументами в mcp_config.json, добавляются автоматически. Относительные пути считаются от корня проекта.",
+    "_readme": "Папки, которые агент объявляет MCP-серверам как разрешённые. Пусто = только корень проекта.",
     "roots": []
   },
   "cache": {
@@ -63,7 +82,31 @@
     "instructions": []
   },
   "profiles": {
-    "_readme": "Профили (роли) агента: имя -> {description, skills, instructions}. skills — имена папок в skills/. Встроенные: php, python, frontend (см. config.py). Свой язык добавляется здесь, код агента менять не нужно. Пример: \"go\": { \"description\": \"Go-разработчик\", \"skills\": [\"code-quality\", \"go-conventions\"] }.",
+    "_readme": "Профили (роли) агента: имя -> {description, skills, instructions}. skills — имена папок в skills/. Свой язык добавляется здесь, код агента менять не нужно.",
+    "python": {
+      "description": "Python-разработчик (pytest, typing, venv)",
+      "skills": [
+        "code-quality",
+        "python-conventions"
+      ],
+      "instructions": []
+    },
+    "php": {
+      "description": "PHP-разработчик (Composer, PSR-12)",
+      "skills": [
+        "code-quality",
+        "php-conventions"
+      ],
+      "instructions": []
+    },
+    "frontend": {
+      "description": "Frontend-разработчик (JS/TS, React, сборка)",
+      "skills": [
+        "code-quality",
+        "frontend-conventions"
+      ],
+      "instructions": []
+    },
     "java": {
       "description": "Java-разработчик (JVM, Spring, Maven/Gradle)",
       "skills": [
@@ -145,64 +188,34 @@
     "timeout": 30,
     "rules": [
       {
-        "ext": [
-          ".php",
-          ".phtml"
-        ],
-        "command": "D:\\xampp\\php\\php.exe -l {file}",
-        "label": "php -l"
-      },
-      {
-        "ext": [
-          ".js",
-          ".mjs",
-          ".cjs"
-        ],
-        "command": "node --check {file}",
-        "label": "node --check"
-      },
-      {
-        "ext": [
-          ".py"
-        ],
+        "ext": [".py"],
         "command": "python -m py_compile {file}",
         "label": "python -m py_compile"
       },
       {
-        "ext": [
-          ".java"
-        ],
-        "command": "javac -proc:only {file}",
-        "label": "javac -proc:only"
+        "ext": [".js", ".mjs", ".cjs"],
+        "command": "node --check {file}",
+        "label": "node --check"
       },
       {
-        "ext": [
-          ".kt",
-          ".kts"
-        ],
-        "command": "kotlinc {file} -d .agent-cache/lint-kotlin",
-        "label": "kotlinc"
+        "ext": [".php", ".phtml"],
+        "command": "php -l {file}",
+        "label": "php -l"
       },
       {
-        "ext": [
-          ".swift"
-        ],
-        "command": "swiftc -parse {file}",
-        "label": "swiftc -parse"
-      },
-      {
-        "ext": [
-          ".go"
-        ],
+        "ext": [".go"],
         "command": "gofmt -e {file}",
         "label": "gofmt -e"
       },
       {
-        "ext": [
-          ".rb"
-        ],
+        "ext": [".rb"],
         "command": "ruby -c {file}",
         "label": "ruby -c"
+      },
+      {
+        "ext": [".json"],
+        "command": "python -m json.tool {file}",
+        "label": "json.tool"
       }
     ]
   },
@@ -211,11 +224,9 @@
     "web": {
       "enabled": true,
       "timeout": 20,
-      "max_chars": 20000,
-      "results": 5,
-      "excerpt_paragraphs": 8
+      "max_chars": 20000
     },
-    "_output_help": "Бюджет вывода инструментов: столько символов результата уходит модели. Большие логи (pytest, сборка, git log, веб-страница) превращаются в выжимку — ошибки + первые/последние строки, а полный текст сохраняется в .agent-cache/output и читается через read_range/search_code.",
+    "_output_help": "Бюджет вывода инструментов: столько символов результата уходит модели. Большие логи превращаются в выжимку, полный текст сохраняется в .agent-cache/output и читается через read_range/search_code.",
     "output": {
       "enabled": true,
       "max_chars": 6000,
@@ -227,7 +238,7 @@
         "read_range"
       ]
     },
-    "_search_help": "Поиск по коду (search_code/file_outline/read_symbol/diff_files): инструменты работают локально и отдают выжимку вместо простыней.",
+    "_search_help": "Поиск по коду (search_code/file_outline/read_symbol/diff_files) работает локально и отдаёт выжимку вместо простыней.",
     "search": {
       "max_results": 60,
       "context": 0,
@@ -235,13 +246,12 @@
     }
   },
   "vscode": {
-    "_readme": "Мост к расширению VS Code (папка vscode-extension/): агент открывает и закрывает файлы прямо в редакторе, поэтому видно, с чем он работает. Расширение пишет порт и токен в .agent-cache/vscode-bridge.json; если оно не запущено, инструменты vscode_* просто не показываются модели.",
+    "_readme": "Мост к расширению VS Code (папка vscode-extension/): агент открывает файлы в редакторе. Расширение пишет порт и токен в .agent-cache/vscode-bridge.json.",
     "enabled": true,
     "auto_open": true,
     "auto_close_previous": false,
     "timeout": 5,
     "auto_start": true,
-    "start_wait": 8,
-    "_auto_start_help": "При старте интерактивного режима, если моста нет: запустить VS Code с проектом (CLI `code`) и ждать мост start_wait секунд. Выключить — auto_start: false; поднять вручную в сессии — команда :vscode start."
+    "start_wait": 8
   }
 }
