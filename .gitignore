@@ -1,12 +1,19 @@
 # Python
 *.pyc
 __pycache__/
+*.egg-info/
 
 # Environment
 .env
 
 # Кэш агента (снапшоты, логи, вывод инструментов, история ввода)
 .agent-cache/
+
+# Рабочий план агента (:plan) — создаётся в целевом проекте, не для коммита
+/PLAN.md
+
+# Кэш тестов
+.pytest_cache/
 
 # Build/deployment
 dist/

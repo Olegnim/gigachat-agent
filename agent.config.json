@@ -244,14 +244,5 @@
       "context": 0,
       "max_files": 5000
     }
-  },
-  "vscode": {
-    "_readme": "Мост к расширению VS Code (папка vscode-extension/): агент открывает файлы в редакторе. Расширение пишет порт и токен в .agent-cache/vscode-bridge.json.",
-    "enabled": true,
-    "auto_open": true,
-    "auto_close_previous": false,
-    "timeout": 5,
-    "auto_start": true,
-    "start_wait": 8
   }
 }

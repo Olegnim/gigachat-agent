@@ -1,0 +1,30 @@
+# Метаданные проекта и требование к интерпретатору.
+#
+# Проект запускается из каталога репозитория (`python agent.py`) и не собирается
+# как устанавливаемый пакет, поэтому [build-system] здесь нет. Файл нужен, чтобы
+# `requires-python` читали IDE, линтеры и Dependabot.
+#
+# Установка зависимостей идёт через requirements.txt (обязательные) и
+# requirements-dev.txt (тесты) — см. README, раздел «Установка».
+# Список в [project].dependencies дублирует requirements.txt, чтобы требования
+# были видны инструментам; при изменении пакетов правьте оба места.
+
+[project]
+name = "gigachat-agent"
+version = "0.1.0"
+description = "CLI-агент для работы с кодом через GigaChat API"
+readme = "README.md"
+requires-python = ">=3.11"
+
+dependencies = [
+    "httpx>=0.27,<1.0",
+    "certifi>=2024.2",
+]
+
+[project.optional-dependencies]
+# Удобный ввод-вывод: без них агент работает в упрощённом режиме.
+tui = ["rich>=13.0,<15.0", "prompt_toolkit>=3.0,<4.0"]
+# MCP-серверы инструментов.
+mcp = ["mcp>=1.0,<2.0"]
+# Тесты.
+dev = ["pytest>=8.0,<10.0"]

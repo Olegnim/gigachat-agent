@@ -204,7 +204,11 @@ class MCPManager:
         if self._stack is not None:
             try:
                 await self._stack.aclose()
-            except (Exception, BaseExceptionGroup):
+            except Exception:
+                # В том числе ExceptionGroup (он наследуется от Exception):
+                # ошибка закрытия MCP не должна ронять агент.
+                # BaseExceptionGroup намеренно не ловим — внутри него может быть
+                # KeyboardInterrupt, и глушить прерывание пользователя нельзя.
                 pass
             self._stack = None
         self._sessions.clear()

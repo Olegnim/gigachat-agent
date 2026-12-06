@@ -115,7 +115,7 @@ from plugins_loader import PluginLoadResult, load_plugins
 from skills_loader import load_skills_for_stack, skills_overview
 from tools import (
     DANGEROUS_TOOLS, GIT_TOOLS, PATH_TOOLS, REGISTRY, TOOLS, VISION_TOOLS,
-    VSCODE_TOOLS, WEB_TOOLS,
+    WEB_TOOLS,
 )
 from tools import digest as digest_tools
 from tools import linter
@@ -693,11 +693,6 @@ def read_image_to_attachment(path: str) -> str:
 
 # ---------- Выполнение инструментов ----------
 
-def _auto_open_in_vscode(name: str, args: dict, result: str) -> str:
-    """Заглушка моста VS Code: расширения в этой сборке нет."""
-    return result
-
-
 async def execute_tool(name: str, args: dict) -> str:
     """Выполняет инструмент (с проверками путей, снапшотами и подтверждением).
 
@@ -752,7 +747,7 @@ async def execute_tool(name: str, args: dict) -> str:
         result = str(result)
         result = digest_tools.compress_result(name, result, args)
         result = linter.lint_result(name, args, result)
-        return _auto_open_in_vscode(name, args, result)
+        return result
 
     if mcp_manager and mcp_manager.has_tool(name):
         if name in DANGEROUS_TOOLS and not confirm(name, args):

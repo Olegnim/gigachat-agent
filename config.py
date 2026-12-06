@@ -527,13 +527,6 @@ def lint_settings() -> dict:
     }
 
 
-def vscode_settings() -> dict:
-    vs = section("vscode") or {}
-    base = {"enabled": True, "auto_open": True, "auto_start": True}
-    base.update(vs)
-    return base
-
-
 def mcp_settings() -> dict:
     return section("mcp")
 

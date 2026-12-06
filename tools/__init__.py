@@ -28,7 +28,6 @@ TOOLS: list[dict] = []
 WEB_TOOLS: set[str] = set()
 GIT_TOOLS: set[str] = set()
 PATH_TOOLS: set[str] = set()
-VSCODE_TOOLS: set[str] = set()
 VISION_TOOLS: set[str] = set()
 DANGEROUS_TOOLS: set[str] = set()
 
@@ -141,8 +140,6 @@ def _tool(name: str, description: str, parameters: dict, *, category: str = "",
             WEB_TOOLS.add(name)
         elif category == "git":
             GIT_TOOLS.add(name)
-        elif category == "vscode":
-            VSCODE_TOOLS.add(name)
         elif category == "vision":
             VISION_TOOLS.add(name)
         if dangerous:
